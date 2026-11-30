@@ -261,9 +261,14 @@ def _cap_samples_per_class(
     samples: Sequence[WAFSample],
     max_per_class: int | None,
     seed: int,
+    shuffle: bool = True,
 ) -> list[WAFSample]:
+    rng = random.Random(seed)
     if max_per_class is None:
-        return list(samples)
+        result = list(samples)
+        if shuffle:
+            rng.shuffle(result)
+        return result
     if max_per_class <= 0:
         raise ValueError(f"max_per_class must be positive, got {max_per_class}")
 
@@ -275,7 +280,6 @@ def _cap_samples_per_class(
         seen_per_label[sample.label].add(sample.text)
         grouped[sample.label].append(sample)
 
-    rng = random.Random(seed)
     balanced: list[WAFSample] = []
     for label in sorted(grouped.keys()):
         bucket = grouped[label]
@@ -283,6 +287,8 @@ def _cap_samples_per_class(
             indices = sorted(rng.sample(range(len(bucket)), max_per_class))
             bucket = [bucket[idx] for idx in indices]
         balanced.extend(bucket)
+    if shuffle:
+        rng.shuffle(balanced)
     return balanced
 
 
@@ -292,9 +298,12 @@ def export_soup_alpaca_jsonl(
     max_per_class: int | None = None,
     seed: int = 42,
     instruction: str = DEFAULT_SOUP_INSTRUCTION,
+    shuffle: bool = True,
 ) -> Path:
     """Export WAFSample records to Alpaca-formatted JSONL compatible with soup-cli and SoupServerBackend."""
-    selected = _cap_samples_per_class(samples, max_per_class=max_per_class, seed=seed)
+    selected = _cap_samples_per_class(
+        samples, max_per_class=max_per_class, seed=seed, shuffle=shuffle
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
         json.dumps(

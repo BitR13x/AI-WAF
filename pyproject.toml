@@ -28,6 +28,7 @@ train = [
     "transformers",
     "datasets",
     "scikit-learn",
+    "matplotlib>=3.8",
     "soup-cli[train]",
 ]
 dev = [
