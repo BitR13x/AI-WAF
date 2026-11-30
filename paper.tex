@@ -1,0 +1,358 @@
+\chapter{Praktická část}
+\thispagestyle{fancy}
+
+%- snyk
+%- iptables / IPS
+%- waf
+Vytvořil jsem stránku běžící na linuxovém serveru, která cíleně obsahuje několik chyb v kódu, tento kód si rozebereme a implementujeme systém, který vyhledá dané chyby a zabrání známým útokům.
+
+Webová stránka, slouží jako správce hesel (password manager), který generuje a ukládá silná a náhodná hesla. Může být často ideálním cílem pro útočníky.
+
+
+Celý kód je k dispozici zde:
+\href{https://github.com/bitr13x/quechall}{https://github.com/bitr13x/quechall}
+
+
+\subsection{Implementace statické analýzy}
+%CI/CD pipelines
+Implementace statické analýzy je poměrně jednoduchá. Vhodnou možností je využití automatizovaných nástrojů, které zajistí pravidelnou aktualizaci a eliminují potřebu manuální kontroly nově objevených zranitelností na denní bázi \cite{Snyk}.
+
+\newpage
+\begin{mintedbox}{bash}
+curl --compressed https://static.snyk.io/cli/latest/snyk-macos -o snyk
+chmod +x ./snyk
+mv ./snyk /usr/local/bin/
+\end{mintedbox}
+
+
+\begin{mintedbox}{xml}
+name: Example workflow using Snyk
+on: push
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@master
+      - name: Run Snyk to check for vulnerabilities
+        uses: snyk/actions/nodemaster
+        continue-on-error: true # To make sure that SARIF upload gets called
+        env:
+          SNYK_TOKEN: \${{ secrets.SNYK_TOKEN }}
+        with:
+          args: --sarif-file-output=snyk.sarif
+      - name: Upload result to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: snyk.sarif
+\end{mintedbox}
+
+\newpage
+\begin{figure}
+    nebo popřípadě manuální cestou:
+    \centering
+    \includegraphics[width=1\linewidth]{img/staticAnaOut.png}
+    \caption*{Výsledek skenu od nástroje Snyk}
+\end{figure}
+\newpage
+
+Při analýze se objevilo několik výsledků. Můžeme si zároveň všimnout, že nástroj nesprávně identifikoval některé soubory – například označil konfigurační soubor jako chybný, což ve skutečnosti nebylo relevantní.
+
+K útokům typu CSRF (Cross-Site Request Forgery) dochází tehdy, když útočník přiměje oběť k neúmyslnému odeslání požadavku na důvěryhodný web. Na rozdíl od phishingu, kde je cílem získat přihlašovací údaje, u CSRF útoku často stačí, aby uživatel klikl na odkaz nebo navštívil stránku. Tento typ útoku však vyžaduje určitou slabinu v cílové aplikaci – typicky absenci správné ochrany proti neoprávněným požadavkům.
+
+Závažnost CSRF útoků se liší podle typu aplikace a citlivosti dat, která zpracovává. V některých případech nemusí být taková zranitelnost kritická, například pokud aplikace neumožňuje nebezpečné operace jako mazání účtu, zapisování dat nebo čtení chráněných informací bez další autorizace.
+
+V konkrétní analyzované aplikaci by však zranitelnost mohla vést k vážné bezpečnostní události. Útočník by například mohl využít následující endpoint k neautorizovanému smazání účtu:
+
+    \textit{router.post('/delete/account', isAuth, () => \{\})}
+
+Abychom zabránili zneužití této chyby, je nutné implementovat vhodná bezpečnostní opatření. Jedním z nejúčinnějších je zavedení tzv. CSRF tokenu. CSRF token je jedinečná, tajná a nepředvídatelná hodnota generovaná serverem, která je následně sdílena s klientem. Každý požadavek, který může změnit stav aplikace, musí tento token obsahovat, čímž se zamezí možnosti podvržení požadavku třetí stranou.
+
+
+\section{Vývoj systému k preventivnímu opatření}
+V této části si představíme několik bezpečnostních opatření, která mohou významně přispět k ochraně serveru před útoky a zranitelnostmi. Každé z nich hraje důležitou roli v celkovém zabezpečení systému a jejich kombinace umožňuje vytvořit vícevrstvou, robustní obranu. % Můžeme zahrnout i Neuronová síť a transformers.
+
+\subsection{Iptables - Linux firewall}
+Iptables je výkonný nástroj pro správu firewallu v systémech Linux, který umožňuje nastavovat pravidla pro filtrování a směrování síťového provozu.
+
+Může být využito například k omezení ICMP protokolu \cite{Cycle}:
+
+\begin{mintedbox}{bash}
+# ICMP (ping) na jeden požadavek za vteřinu
+sudo iptables -A INPUT -p icmp -m limit --limit 1/sec -j ACCEPT
+sudo iptables -A INPUT -p icmp -j DROP
+\end{mintedbox}
+
+\subsubsection{Intrusion prevention/detection system (IPS/IDS)}
+Pro zvýšení úrovně ochrany systému můžeme využít software jménem Suricata, který výrazně usnadňuje implementaci detekce narušení (IDS/IPS). Suricata pracuje na principu porovnávání síťového provozu s předem definovanými vzory (signaturami), což je velmi efektivní pro detekci známých útoků. Tato metoda však naráží na své limity při pokusu identifikovat nové, neznámé nebo upravené typy útoků, které signatury zatím neobsahují.
+
+Pro řešení této slabiny lze Suricatu doplnit o pokročilejší techniky, které zvyšují její detekční schopnosti. Mezi tyto strategie patří analýza chování, heuristická detekce, detekce anomálií či integrace s nástroji využívajícími strojové učení. Tyto přístupy umožňují identifikovat podezřelé vzorce chování i bez znalosti konkrétní signatury, čímž zajišťují vyšší odolnost vůči tzv. zero-day útokům.
+
+Další využívanou metodou je geografické blokování (geoblocking), které spočívá v omezení přístupu na základě zeměpisného původu IP adresy. Tato strategie může být efektivní zejména v případech, kdy většina útoků přichází z konkrétních regionů. Před jejím zavedením je však nezbytné důkladně zvážit povahu poskytovaných služeb, charakter typických uživatelů i možné dopady na obchodní provoz. Je důležité mít na paměti, že geoblocking sám o sobě nezaručuje plnou ochranu – útočníci mohou své IP adresy maskovat pomocí VPN, proxy serverů či dalších anonymizačních nástrojů.
+
+Kombinací nástroje iptables a jazyka Python lze vytvořit vlastní systém detekce a prevence útoků (IDS/IPS), který dokáže zachytit síťové pakety ještě předtím, než dorazí k cílové službě.
+
+Například pomocí knihoven jako NFQueue či Scapy v Pythonu lze:
+
+\begin{itemize}
+    \item Analyzovat pakety v reálném čase
+    \item Rozpoznat podezřelé vzorce
+    \item Provést automatickou akci (např. zahození paketu nebo blokaci IP adresy)
+\end{itemize}
+
+Tento typ jsem využil pro blokování IP adresy:
+\begin{mintedbox}{python}
+# sudo iptables -A INPUT -p tcp --dport \$ANY_IP -j NFQUEUE --queue-num 1
+
+from netfilterqueue import NetfilterQueue
+from scapy.all import IP
+
+# win - alternative netsh
+def process_packet(packet):
+    scapy_packet = IP(packet.get_payload())
+    with open("./blacklist.txt") as f:
+        ip_list = f.read().split("\n")
+
+    if scapy_packet.src in ip_list:
+        print(f"Dropping Packet: {scapy_packet.summary()}")
+        packet.drop()
+    else:
+        packet.accept()
+
+# Start Netfilter Queue
+nfqueue = NetfilterQueue()
+nfqueue.bind(1, process_packet)
+
+print("Monitoring Traffic in Real-Time")
+try:
+    nfqueue.run()
+except KeyboardInterrupt:
+    print("\nStopping Firewall...")
+    nfqueue.unbind()
+\end{mintedbox}
+
+Služby, které chceme mít přístupné pouze pro specifické adresy, můžeme použít stejnou metodu.
+
+
+\subsection{Neuronové sítě}
+Neuronová síť se může učit z historických dat, kde si najde vzory, které nemusí být zřejmé pomocí tradičních metod založených na porovnávání vzorů. To zvyšuje schopnost identifikovat nové a sofistikované útoky.
+
+Pro otestování efektivity tohoto přístupu jsem se rozhodl vytvořit vlastní model strojového učení, jehož úkolem bylo klasifikovat, zda se jedná o phishingový e-mail, nebo legitimní zprávu.
+
+Cílem experimentu bylo ověřit, jak dobře může neuronová síť rozpoznat podvodné vzorce a oddělit je od běžné komunikace.
+
+\begin{mintedbox}{python}
+from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.model_selection import train_test_split
+import pickle
+
+data = pd.read_csv("spam.csv")
+df = pd.DataFrame(data)
+
+vectorizer = CountVectorizer()
+X = vectorizer.fit_transform(df['Message'])
+
+y = df['Category']
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2)
+
+from sklearn.naive_bayes import MultinomialNB
+clf = MultinomialNB()
+clf.fit(X_train, y_train)
+
+from sklearn.metrics import classification_report
+y_pred = clf.predict(X_test)
+print(classification_report(y_test, y_pred))
+\end{mintedbox}
+
+
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{img/PhishingPerformence.png}
+    \caption{Výsledek trénování neuronové sítě (MultinomialNB)}
+\end{figure}
+
+Pomocí tohoto jednoduchého modelu jsem dosáhl přibližně přesnosti 90\%. Díky tomuto výsledku jsem usoudil, že takový model může být v praxi integrován do filtračních systémů.
+
+\subsection{Zaznamenávání chyb}
+Mezi další důležitá preventivní opatření patří také zaznamenávání (logování) chyb. Logování hraje klíčovou roli při identifikaci problémů jak ve fázi vývoje, tak i při monitorování aplikace v produkčním prostředí. V případě narušení bezpečnosti může detailní záznam výrazně usnadnit zpětnou analýzu a určení příčiny incidentu. Typicky se zaznamenávají informace jako časové razítko, typ chyby, úroveň závažnosti a kontext, ve kterém chyba nastala. Kvalitní logování tak zvyšuje transparentnost systému a přispívá k rychlejší reakci na incidenty.
+
+
+
+\subsection{Implementace Web application firewall (WAF)}
+Pro ochranu webové aplikace je nezbytné zachytit HTTP(S) požadavky ještě před jejich doručením na cílový server. Tím získáme možnost analyzovat obsah požadavku a rozhodnout, zda obsahuje potenciálně škodlivý kód.
+
+Tento krok realizujeme pomocí komponenty reverse-proxy, kterou jsem naprogramoval v jazyce Python. Reverse-proxy funguje jako prostředník mezi uživatelem a serverem. Veškerý provoz prochází nejprve přes tuto proxy, která následně rozhodne, zda požadavek předá dále. Díky této architektuře mám plný přístup k jednotlivým požadavkům, a mohu tak implementovat bezpečnostní mechanismy.
+
+\subsubsection{Signature-based WAF}
+WAF založený na signatuře je bezpečnostní mechanismus určený k detekci známých vzorů nebo signatur škodlivé činnosti.
+
+Tyto signatury jsou v podstatě jedinečné otisky prstů nebo charakteristiky známých hrozeb, jako jsou viry, červi nebo specifické vzory útoků.
+
+\textbf{Jak to funguje:}
+Bezpečnostní experti analyzují a definují jedinečné charakteristiky známých hrozeb. Ty mohou zahrnovat specifické sekvence dat, vzory bajtů nebo chování spojené s konkrétním útokem.
+
+Abstraktně by daná implementace mohla vypadat následovně:
+
+\begin{mintedbox}{python}
+import re
+
+class SignatureBasedIDS:
+    def __init__(self, signatures):
+        self.signatures = signatures
+
+    def detect_signature(self, packet):
+        for signature in self.signatures:
+            if re.search(signature, packet):
+                return True # packet dangerous
+        return False
+\end{mintedbox}
+
+\textbf{Omezení:}
+Přestože jsou systémy WAF založené na signaturách účinné proti známým hrozbám, mají svá omezení. Nemusí odhalit komplikovanější útoky nebo tzv. zero-day útoky, pro které ještě nejsou k dispozici signatury.
+
+
+\subsubsection{AI-powered WAF}
+AI-powered Web Application Firewall využívá umělou inteligenci a strojové učení k detekci a blokování webových útoků v reálném čase.
+
+\textbf{Jak to funguje:}
+AI modely analyzují chování provozu a identifikují anomálie nebo podezřelé vzory, které mohou naznačovat nový nebo upravený typ útoku. Díky schopnosti učit se z historických dat a adaptovat se na nové hrozby dokáže AI-powered WAF zvýšit přesnost detekce a snížit počet falešných poplachů.
+
+\textbf{Omezení:}
+Mohou se vyskytnout falešně pozitivní (nesprávné rozpoznání běžné činnosti jako hrozby) a falešně negativní (přehlédnutí skutečných hrozeb).
+
+
+\subsubsection{Hybrid WAF}
+Bezpečnostní mechanismus, který kombinuje silné stránky přístupů WAF založených na signatuře a umělou inteligenci. Tento hybridní model je navržen tak, aby zlepšil celkové schopnosti detekce narušení tím, že řeší omezení jednotlivých metod.
+
+Hybrid je velmi užitečné využívat, ale zabere hodně času si vytrénovat vlastní model od nuly. Proto jsem využil model \textit{distilbert-base-uncased}, který jsem dotrénoval.
+
+\newpage
+\begin{figure}
+    \centering
+    \includegraphics[width=1\linewidth]{img/AIArchitectureWAF.png}
+    \caption{Architektura Hybrid WAF}
+    \label{fig:enter-label}
+\end{figure}
+
+První potřebujeme data. \par
+
+
+\textbf{Shromažďování a čištění dat:}
+
+Můžeme začít zachycováním a shromažďováním paketů HTTP(S) ze sítě.
+Ze zachycených paketů odstraníme všechny nepodstatné nebo nadbytečné informace, abyste snížili šum. To může zahrnovat vyřazení jiných přenosů než HTTP(S) nebo odstranění nepotřebných polí.
+
+
+\begin{enumerate}
+\item \textbf{HTTP Analýza:}
+K naučení umělé inteligence můžeme využít následující věci:
+
+    \item \textbf{Analýza URL:}
+Vlastnosti související s adresou URL, jako je délka cesty, informace o doméně a přítomnost parametrů dotazu.
+
+    \item \textbf{Délka paketu:}
+Délku užitečného zatížení v paketu HTTP(S). To může být klíčovým ukazatelem toho, zda jsou přenášena data.
+
+    \item \textbf{Přítomnost speciálních znaků:}
+Přítomnost speciálních znaků, technik kódování nebo anomálií, které mohou naznačovat potenciální bezpečnostní problémy.
+
+    \item \textbf{Statistika datového zatížení:}
+Základní statistiky užitečného zatížení, například průměr, medián a směrodatnou odchylku. Neobvykle vysoké nebo nízké hodnoty mohou naznačovat abnormální chování.
+
+    \item \textbf{Frekvence požadavků:}
+Četnost požadavků HTTP(S) v daném časovém rámci. Náhlé nárůsty nebo nepravidelné vzorce.
+
+\end{enumerate}
+
+
+\textbf{Trénování neuronové sítě:} \par
+Pro vytrénování jsem využil databázi fwaf-dataset \cite{fwaf-dataset} a jednu vlastní, kterou jsem vytvořil z listu útoků \cite{swisskyrepo-no-date}. Pro trénování jsem využil dříve zmíněného algoritmu backpropagation z knihovny PyTorch. První jsem vytrénoval neuronovou síť na rozpoznávání URL a později na rozpoznání dat.
+
+Celé trénování proběhlo na mém počítači s grafickou kartou AMD MI25.
+
+
+\textbf{Vyhodnocení a testování:}
+
+Pro vyhodnocení jsem využil knihovny sklearn:
+
+\begin{mintedbox}{python}
+avg_eval_loss = total_eval_loss / len(eval_dataloader)
+accuracy = accuracy_score(all_labels, all_predictions)
+precision, recall, f1, _ = precision_recall_fscore_support(all_labels, all_predictions, average='weighted')
+
+evaluation_results = {
+    'eval_loss': avg_eval_loss,
+    'eval_accuracy': accuracy,
+    'eval_precision': precision,
+    'eval_recall': recall,
+    'eval_f1': f1
+}
+
+print("Evaluation Results:")
+print(evaluation_results)
+
+\end{mintedbox}
+\newpage
+Kde následující funkce by šly vyjádřit pomocí vzorce:
+
+\[Accuracy = \frac{(TP + TN)}{(TP + TN + FP + FN)}\]
+\[Precision = \frac{TP}{(TP + FP)}\]
+\[Recall = \frac{TP}{(TP + FN)}\]
+\[F1Score = 2 * \frac{recall * precision}{recall + precision}\]
+
+Výsledky:
+\begin{mintedbox}{python}
+# url AI
+{
+    'eval_loss': 0.03373437546988807,
+    'eval_accuracy': 0.9939415389740173,
+    'eval_precision': 0.9939939186218505,
+    'eval_recall': 0.9939415389740173,
+    'eval_f1': 0.9939541959255754
+}
+
+# data AI
+{
+    'eval_loss': 0.06734576225195836,
+    'eval_accuracy': 0.9838374717832957,
+    'eval_precision': 0.9840538578454315,
+    'eval_recall': 0.9838374717832957,
+    'eval_f1': 0.9834162528434375
+}
+\end{mintedbox}
+
+
+% Mimo jiné musíme zvážit mnohé problémy a výzvy, které zahrnuje IDS/IPS.
+
+\newpage
+\subsubsection{Výzvy a zvážení}
+
+\textbf{Zpracování požadavků v reálném čase:}
+
+\begin{itemize}
+ \item \textbf{Výzva:} Systémy WAF musí zpracovávat a analyzovat síťový provoz nebo činnost systému v reálném čase, aby mohly účinně odhalovat hrozby a reagovat na ně. Vysokorychlostní sítě a velké objemy dat mohou zatížit možnosti zpracování.
+
+ \item \textbf{Zvážení:} Použití optimalizovaných algoritmů, hardwarové akcelerace a efektivních technik zpracování dat může zvýšit možnosti zpracování dat v reálném čase.
+\end{itemize}
+
+
+\textbf{Kvalita a množství školicích dat:}
+
+\begin{itemize}
+ \item \textbf{Výzva:} Systémy založené na umělé inteligenci vyžadují kvalitní tréninková data, aby bylo možné stanovit přesné výchozí hodnoty normálního chování. Nedostatečná nebo nepřesná tréninková data mohou vést k vysoké míře falešně pozitivních nebo negativních výsledků.
+
+ \item \textbf{Zvážení:} Shromažďování reprezentativních a různorodých souborů trénovacích dat, pravidelná aktualizace trénovacích dat s ohledem na změny v prostředí sítě nebo systému a používání technik předzpracování dat k odstranění šumu může zlepšit kvalitu a relevanci trénovacích dat.
+\end{itemize}
+
+
+\chapter{Závěr}
+\thispagestyle{fancy}
+% Shrnutí hlavních zjištění a dosažených výsledků.
+% Diskuse o důležitosti pravidelného monitorování a aktualizací bezpečnostních opatření.
+V této práci je ukázáno, že vytvoření komplexního bezpečnostního systému pro serverové prostředí je nejen možné, ale i vysoce efektivní při využití kombinace více vrstev ochrany, včetně WAF, iptables a statické analýzy zranitelností. Kvalitní bezpečnostní architektura může výrazně snížit riziko úspěšných kybernetických útoků, jako jsou XSS, XXE, CSRF, DDoS nebo SQL injection.
+
+Absence dostatečných bezpečnostních opatření činí servery zranitelnými vůči celé řadě hrozeb, což může vést k závažným důsledkům – od finančních ztrát přes poškození pověsti až po právní postihy. Vhodně navržený systém ochrany, postavený na otevřených technologiích a rozšiřitelný o umělou inteligenci, tak představuje důležitý krok k odolnějšímu a bezpečnějšímu digitálnímu prostředí. \cite{harper-2018}
+
+Celý kód je veřejně dostupný zde:
+\href{https://github.com/BitR13x/AI-WAF}{https://github.com/BitR13x/AI-WAF}
+
+
