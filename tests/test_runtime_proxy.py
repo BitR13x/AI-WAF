@@ -181,11 +181,13 @@ async def test_admin_token_protection_hot_reload_and_upstream_502(tmp_path: Path
         assert (await client.get("/admin/blocking")).status_code == 401
         assert (await client.post("/admin/blocking", json={"block_requests": False})).status_code == 401
         assert (await client.post("/admin/reload")).status_code == 401
+        assert (await client.get("/stats")).status_code == 401
         assert (await client.get("/admin/blocking", headers={"X-Admin-Token": "wrong"})).status_code == 401
 
         auth_headers = {"X-Admin-Token": "secret-admin-token"}
         r_get = await client.get("/admin/blocking", headers=auth_headers)
         assert r_get.status_code == 200 and r_get.json() == {"block_requests": True}
+        assert (await client.get("/stats", headers=auth_headers)).status_code == 200
 
         r_ok = await client.get("/newly-added", headers={"User-Agent": "Mozilla/5.0"})
         assert r_ok.status_code == 200
@@ -465,6 +467,7 @@ async def test_reverse_proxy_deduplicates_case_variant_forwarded_headers():
     )
     cfg = WAFConfig(
         block_requests=True,
+        trust_proxy_headers=True,
         upstream_url="http://upstream.local",
         rules_dir=REPO_ROOT / "rules",
         block_template_path=REPO_ROOT / "page" / "error.html",
@@ -493,7 +496,7 @@ async def test_reverse_proxy_deduplicates_case_variant_forwarded_headers():
 
     assert len(seen_headers) == 2
     first_pairs = seen_headers[0]
-    assert [v for k, v in first_pairs if k == "x-forwarded-for"] == ["10.0.0.1, 10.0.0.2"]
+    assert [v for k, v in first_pairs if k == "x-forwarded-for"] == ["10.0.0.1, 10.0.0.2, 198.51.100.42"]
     assert [v for k, v in first_pairs if k == "x-request-id"] == ["req-abc-123"]
 
     second_pairs = seen_headers[1]
@@ -587,5 +590,165 @@ async def test_reverse_proxy_trust_proxy_headers_spoofing_and_forward_auth(
             headers={"User-Agent": "Mozilla/5.0", "X-Forwarded-For": "198.51.100.10"},
         )
         assert allowed.status_code == 200
+
+    await upstream_client.aclose()
+
+
+@pytest.mark.anyio
+async def test_admin_loopback_vs_non_loopback_access_control():
+    cfg_no_token = WAFConfig(
+        block_requests=True,
+        upstream_url="http://upstream.local",
+        rules_dir=REPO_ROOT / "rules",
+        block_template_path=REPO_ROOT / "page" / "error.html",
+        admin_token=None,
+    )
+    app_no_token = create_app(cfg_no_token)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_no_token, client=("203.0.113.42", 12345)),
+        base_url="http://waf.local",
+    ) as remote_client:
+        for method, path, kwargs in (
+            ("GET", "/admin/blocking", {}),
+            ("POST", "/admin/blocking", {"json": {"block_requests": False}}),
+            ("POST", "/admin/reload", {}),
+            ("GET", "/stats", {}),
+        ):
+            res = await remote_client.request(
+                method,
+                path,
+                headers={"X-Forwarded-For": "127.0.0.1"},
+                **kwargs,
+            )
+            assert res.status_code == 403, f"Expected 403 for {method} {path}, got {res.status_code}"
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_no_token, client=("127.0.0.1", 12345)),
+        base_url="http://waf.local",
+    ) as local_client:
+        assert (await local_client.get("/admin/blocking")).status_code == 200
+        assert (await local_client.get("/stats")).status_code == 200
+        assert (await local_client.post("/admin/reload")).status_code == 200
+
+    cfg_with_token = WAFConfig(
+        block_requests=True,
+        upstream_url="http://upstream.local",
+        rules_dir=REPO_ROOT / "rules",
+        block_template_path=REPO_ROOT / "page" / "error.html",
+        admin_token="remote-secret",
+    )
+    app_with_token = create_app(cfg_with_token)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_with_token, client=("203.0.113.42", 12345)),
+        base_url="http://waf.local",
+    ) as authed_remote:
+        assert (await authed_remote.get("/admin/blocking")).status_code == 401
+        assert (
+            await authed_remote.get("/admin/blocking", headers={"X-Admin-Token": "remote-secret"})
+        ).status_code == 200
+        assert (
+            await authed_remote.get("/stats", headers={"X-Admin-Token": "remote-secret"})
+        ).status_code == 200
+        assert (
+            await authed_remote.post("/admin/reload", headers={"X-Admin-Token": "remote-secret"})
+        ).status_code == 200
+
+
+@pytest.mark.anyio
+async def test_reverse_proxy_raw_path_xff_overwrite_body_bounds_and_disable_forward_auth(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("AI_WAF_ENABLE_FORWARD_AUTH", "false")
+    monkeypatch.setenv("AI_WAF_MAX_BODY_BYTES", "64")
+    monkeypatch.setenv("AI_WAF_MAX_RESPONSE_BYTES", "128")
+    loaded = load_config(REPO_ROOT / "config" / "waf.yaml")
+    assert loaded.enable_forward_auth is False
+    assert loaded.max_body_bytes == 64
+    assert loaded.max_response_bytes == 128
+    monkeypatch.delenv("AI_WAF_ENABLE_FORWARD_AUTH", raising=False)
+    monkeypatch.delenv("AI_WAF_MAX_BODY_BYTES", raising=False)
+    monkeypatch.delenv("AI_WAF_MAX_RESPONSE_BYTES", raising=False)
+
+    seen_requests: list[tuple[bytes, list[tuple[str, str]]]] = []
+
+    async def mock_upstream(request: httpx.Request) -> httpx.Response:
+        seen_requests.append((request.url.raw_path, [(k.lower(), v) for k, v in request.headers.multi_items()]))
+        if request.url.path == "/huge-text":
+            return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"A" * 256)
+        if request.url.path == "/binary-stream":
+            return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=b"\x00\x01" * 200)
+        return httpx.Response(200, json={"raw_path": request.url.raw_path.decode("latin-1")})
+
+    upstream_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(mock_upstream), base_url="http://upstream.local"
+    )
+    cfg = WAFConfig(
+        block_requests=True,
+        trust_proxy_headers=False,
+        enable_forward_auth=False,
+        max_body_bytes=32,
+        max_response_bytes=128,
+        upstream_url="http://upstream.local",
+        rules_dir=REPO_ROOT / "rules",
+        block_template_path=REPO_ROOT / "page" / "error.html",
+    )
+    app = create_app(cfg, http_client=upstream_client)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("198.51.100.77", 54321)),
+        base_url="http://waf.local",
+    ) as client:
+        # 1. Raw path %2F preserved to upstream + spoofed XFF overwritten when trust_proxy_headers=False
+        r_raw = await client.get(
+            "/items/a%2Fb?k=1%262",
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "X-Forwarded-For": "10.0.0.1, 10.0.0.2",
+                "X-Real-IP": "10.0.0.1",
+            },
+        )
+        assert r_raw.status_code == 200
+        assert r_raw.json()["raw_path"] == "/items/a%2Fb?k=1%262"
+        assert seen_requests[0][0] == b"/items/a%2Fb?k=1%262"
+        hdrs = seen_requests[0][1]
+        assert [v for k, v in hdrs if k == "x-forwarded-for"] == ["198.51.100.77"]
+        assert [v for k, v in hdrs if k == "x-real-ip"] == []
+
+        # 2. enable_forward_auth=False disables /inspect oracle (proxies /inspect normally instead of reading X-Forwarded-Uri)
+        r_inspect = await client.get(
+            "/inspect",
+            headers={"User-Agent": "Mozilla/5.0", "X-Forwarded-Uri": "/.env"},
+        )
+        assert r_inspect.status_code == 200
+        assert r_inspect.json()["raw_path"] == "/inspect"
+
+        # 3. max_body_bytes returns 413 Content Too Large (both declared Content-Length and chunked stream)
+        r_too_big = await client.post(
+            "/submit",
+            content=b"x" * 64,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        assert r_too_big.status_code == 413
+
+        async def _chunked_payload():
+            yield b"x" * 20
+            yield b"y" * 20
+
+        r_chunked_big = await client.post(
+            "/submit",
+            content=_chunked_payload(),
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        assert r_chunked_big.status_code == 413
+
+        # 4. max_response_bytes rejects oversized text response with 502 while streaming binary response through
+        r_huge_text = await client.get("/huge-text", headers={"User-Agent": "Mozilla/5.0"})
+        assert r_huge_text.status_code == 502
+
+        r_bin_stream = await client.get("/binary-stream", headers={"User-Agent": "Mozilla/5.0"})
+        assert r_bin_stream.status_code == 200
+        assert len(r_bin_stream.content) == 400
 
     await upstream_client.aclose()

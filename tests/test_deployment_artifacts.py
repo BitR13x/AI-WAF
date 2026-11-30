@@ -18,6 +18,7 @@ def test_compose_ci_grafana_and_shell_scripts_are_valid():
         True,
         "true",
     )
+    assert "change-me-in-prod" in env_joined
 
     ci = yaml.safe_load((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     assert "jobs" in ci and "test" in ci["jobs"]
@@ -75,6 +76,8 @@ def test_legacy_iptables_scripts_removed_and_readme_complete():
     for required_token in (
         "/inspect",
         "/admin/blocking",
+        "X-Admin-Token",
+        "proxy_pass_request_body off;",
         "AI_WAF_BLOCK_REQUESTS",
         "soup-cli",
         "Heretic",

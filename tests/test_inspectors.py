@@ -53,6 +53,64 @@ def test_ip_reputation_reload_ipv6_and_invalid_ip(tmp_path: Path):
     assert strict.inspect_request(build_request_context("GET", "/", {}, client_ip="not-an-ip")).rule_id == "IP-NOT-WHITELISTED"
 
 
+def test_ip_reputation_ipv4_mapped_ipv6_matches_ipv4_blacklist_and_whitelist(tmp_path: Path):
+    bl = tmp_path / "bl.txt"
+    wl = tmp_path / "wl.txt"
+    bl.write_text("203.0.113.0/24\n198.51.100.9\n", encoding="utf-8")
+    wl.write_text("203.0.113.5\n", encoding="utf-8")
+
+    insp = IPReputationInspector(blacklist_path=bl, whitelist_path=wl, enforce_whitelist=False)
+    blocked_cidr = insp.inspect_request(
+        build_request_context("GET", "/", {}, client_ip="::ffff:203.0.113.42")
+    )
+    assert blocked_cidr.allowed is False and blocked_cidr.rule_id == "IP-BLACKLIST"
+
+    blocked_exact = insp.inspect_request(
+        build_request_context("GET", "/", {}, client_ip="::ffff:198.51.100.9")
+    )
+    assert blocked_exact.allowed is False and blocked_exact.rule_id == "IP-BLACKLIST"
+
+    allowed_wl = insp.inspect_request(
+        build_request_context("GET", "/", {}, client_ip="::ffff:203.0.113.5")
+    )
+    assert allowed_wl.allowed is True
+
+    strict_wl = IPReputationInspector(whitelist_path=wl, enforce_whitelist=True)
+    assert (
+        strict_wl.inspect_request(
+            build_request_context("GET", "/", {}, client_ip="::ffff:203.0.113.5")
+        ).allowed
+        is True
+    )
+    assert (
+        strict_wl.inspect_request(
+            build_request_context("GET", "/", {}, client_ip="::ffff:203.0.113.42")
+        ).rule_id
+        == "IP-NOT-WHITELISTED"
+    )
+
+
+def test_signatures_block_null_byte_and_invalid_utf8_post_body(tmp_path: Path):
+    for sub in ("url", "agents", "body"):
+        (tmp_path / sub).mkdir()
+    (tmp_path / "body" / "php.data").write_text("shell_exec\n", encoding="utf-8")
+
+    sig = SignatureInspector(tmp_path / "url", tmp_path / "agents", tmp_path / "body")
+    for ct in ("application/x-www-form-urlencoded", "application/json", ""):
+        headers = {"User-Agent": "Mozilla/5.0"}
+        if ct:
+            headers["Content-Type"] = ct
+        ctx = build_request_context(
+            "POST",
+            "/submit",
+            headers,
+            raw_body=b"cmd=shell_exec('id')\x00\xff",
+        )
+        assert ctx.is_binary_body is False
+        res = sig.inspect_request(ctx)
+        assert res.allowed is False and res.rule_id == "SIG-BODY"
+
+
 def test_signatures_crlf_missing_newline_and_case_insensitive(tmp_path: Path):
     for sub in ("url", "agents", "body", "errors"):
         (tmp_path / sub).mkdir()

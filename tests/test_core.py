@@ -30,6 +30,52 @@ def test_binary_body_detection_does_not_raise():
     assert format_classifier_input(ctx).startswith("[METHOD] POST [URI] /upload [BODY] ")
 
 
+def test_null_bytes_and_invalid_utf8_in_text_or_form_body_are_normalized():
+    for headers in (
+        {"Content-Type": "application/x-www-form-urlencoded"},
+        {"Content-Type": "application/json"},
+        {},
+    ):
+        ctx = build_request_context(
+            method="POST",
+            raw_path="/submit",
+            headers=headers,
+            raw_body=b"cmd=shell_exec('id')\x00\xff",
+        )
+        assert ctx.is_binary_body is False, headers
+        assert "\x00" not in ctx.normalized_body
+        assert "shell_exec('id')" in ctx.normalized_body
+
+    image_ctx = build_request_context(
+        method="POST",
+        raw_path="/upload",
+        headers={"Content-Type": "image/png"},
+        raw_body=b"cmd=shell_exec('id')",
+    )
+    assert image_ctx.is_binary_body is True
+    assert image_ctx.normalized_body == ""
+
+
+def test_pipeline_populates_nonzero_stage_latency_when_unset():
+    class ZeroLatencyAllow:
+        name = "zero_allow"
+
+        def inspect_request(self, ctx: RequestContext) -> Decision:
+            return Decision(allowed=True, action="allow", stage=self.name)
+
+    class ExplicitLatencyAllow:
+        name = "explicit_allow"
+
+        def inspect_request(self, ctx: RequestContext) -> Decision:
+            return Decision(allowed=True, action="allow", stage=self.name, latency_ms=12.5)
+
+    pipe = WAFPipeline([ZeroLatencyAllow(), ExplicitLatencyAllow()])
+    decision, trace = pipe.evaluate_request(build_request_context("GET", "/test", {}))
+    assert decision.allowed is True
+    assert trace[0].latency_ms > 0.0
+    assert trace[1].latency_ms == 12.5
+
+
 def test_empty_path_and_body_context():
     ctx = build_request_context(
         method="get",

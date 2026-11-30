@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+import time
 from typing import Protocol, TypeVar
 
 from ai_waf.core.context import Decision, PipelineMode, RequestContext, ResponseContext
@@ -74,7 +75,11 @@ class WAFPipeline:
         first_hit: Decision | None = None
 
         for inspector in inspectors:
+            started = time.perf_counter()
             decision = invoke(inspector, ctx)
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            if decision.latency_ms == 0.0:
+                decision = replace(decision, latency_ms=elapsed_ms)
             if not decision.allowed:
                 if self.block_requests:
                     trace.append(decision)
