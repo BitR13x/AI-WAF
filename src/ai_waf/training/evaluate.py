@@ -7,10 +7,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 
 from ai_waf.inspectors.ai_classifier import DEFAULT_BENIGN_LABELS
@@ -135,6 +131,11 @@ def generate_training_graphs(
     benign_indices: set[int] | frozenset[int] = frozenset({0}),
 ) -> list[Path]:
     """Render evaluation and dataset diagnostic PNG charts to output_dir without GUI backends."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
     y_true_arr, y_prob_arr = _validate_eval_arrays(y_true, y_prob)
     output_dir.mkdir(parents=True, exist_ok=True)
     generated: list[Path] = []

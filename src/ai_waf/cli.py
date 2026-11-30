@@ -12,13 +12,6 @@ from ai_waf.core.normalizer import build_request_context
 from ai_waf.runtime.config import load_config
 from ai_waf.runtime.proxy_app import build_pipeline, create_app
 from ai_waf.runtime.updater import sync_rules as run_sync_rules
-from ai_waf.training.datasets import (
-    export_soup_alpaca_jsonl,
-    fetch_missing_datasets,
-    load_attack_dir,
-    load_legacy_fwaf_dir,
-)
-from ai_waf.training.soup import validate_soup_config
 
 app = typer.Typer(
     name="ai-waf",
@@ -164,6 +157,8 @@ def fetch_datasets(
     timeout: float = typer.Option(30.0, "--timeout", help="HTTP request timeout in seconds."),
 ) -> None:
     """Download public FWAF and PayloadsAllTheThings datasets and extract SSRF seeds."""
+    from ai_waf.training.datasets import fetch_missing_datasets
+
     fetched = fetch_missing_datasets(data_dir=data_dir, ssrf_seed_path=ssrf_seed, timeout=timeout)
     if not fetched:
         typer.echo("No datasets fetched.")
@@ -200,6 +195,14 @@ def prepare_soup_data(
     ),
 ) -> None:
     """Combine FWAF and attack datasets into balanced Alpaca JSONL for soup-cli."""
+    from ai_waf.training.datasets import (
+        export_soup_alpaca_jsonl,
+        fetch_missing_datasets,
+        load_attack_dir,
+        load_legacy_fwaf_dir,
+    )
+    from ai_waf.training.soup import validate_soup_config
+
     if fetch_missing:
         fetch_missing_datasets(data_dir=data_dir)
 

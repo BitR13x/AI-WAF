@@ -1,5 +1,7 @@
+import importlib
 import json
 from pathlib import Path
+import sys
 
 import httpx
 import numpy as np
@@ -148,3 +150,68 @@ def test_attack_dir_loader_export_bundle_device_and_cli(tmp_path: Path):
     assert res.exit_code == 0, res.output
     lines = out_jsonl.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 6  # 2 goodqueries, 1 badqueries, 2 sqli, 1 xss
+
+
+def test_prepare_soup_data_shuffles_across_classes(tmp_path: Path):
+    fwaf_dir = tmp_path / "fwaf-dataset"
+    fwaf_dir.mkdir(parents=True)
+    (fwaf_dir / "goodqueries.txt").write_text(
+        "\n".join(f"/page/{i}" for i in range(60)) + "\n",
+        encoding="utf-8",
+    )
+    (fwaf_dir / "badqueries.txt").write_text(
+        "\n".join(f"/?bad={i}' OR 1=1" for i in range(60)) + "\n",
+        encoding="utf-8",
+    )
+    attack_dir = tmp_path / "attack-datasets"
+    attack_dir.mkdir(parents=True)
+    (attack_dir / "sqli.txt").write_text(
+        "\n".join(f"' UNION SELECT {i}--" for i in range(60)) + "\n",
+        encoding="utf-8",
+    )
+
+    out_jsonl = tmp_path / "shuffled.jsonl"
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "prepare-soup-data",
+            "--data-dir",
+            str(tmp_path),
+            "--output",
+            str(out_jsonl),
+            "--max-per-class",
+            "50",
+            "--seed",
+            "42",
+            "--no-fetch-missing",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    reloaded = load_jsonl_samples(out_jsonl)
+    assert len(reloaded) == 150
+    first_50_labels = {sample.label for sample in reloaded[:50]}
+    assert first_50_labels == {"goodqueries", "badqueries", "sqli"}
+
+
+def test_cli_and_evaluate_import_without_matplotlib(monkeypatch: pytest.MonkeyPatch):
+    for mod_name in list(sys.modules):
+        if mod_name == "matplotlib" or mod_name.startswith("matplotlib."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    monkeypatch.setitem(sys.modules, "matplotlib.pyplot", None)
+
+    for target_mod in ("ai_waf.cli", "ai_waf.training.evaluate", "ai_waf.training"):
+        monkeypatch.delitem(sys.modules, target_mod, raising=False)
+
+    cli_mod = importlib.import_module("ai_waf.cli")
+    eval_mod = importlib.import_module("ai_waf.training.evaluate")
+
+    assert hasattr(cli_mod, "app")
+    thresh = eval_mod.calibrate_threshold_for_fpr(
+        [0, 1, 0, 1],
+        np.array([[0.95, 0.05], [0.05, 0.95], [0.92, 0.08], [0.04, 0.96]]),
+        benign_indices={0},
+        max_fpr=0.01,
+    )
+    assert 0.5 <= thresh <= 0.99
