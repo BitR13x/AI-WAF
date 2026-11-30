@@ -73,7 +73,7 @@ Runtime configuration is loaded from `config/waf.yaml` (or `AI_WAF_CONFIG`) and 
 | `AI_WAF_BLOCK_REQUESTS` | `true` | `true` for active HTTP 403 blocking; `false` for detect-only (`log_only`) |
 | `AI_WAF_UPSTREAM_URL` | `http://127.0.0.1:8000` | Backend upstream URL for reverse-proxy mode |
 | `AI_WAF_ENABLE_AI` | `false` | Enable AI classifier stage (requires `AI_WAF_MODEL_DIR`) |
-| `AI_WAF_MODEL_DIR` | `null` | Directory containing `manifest.json` (`soup_server` or `onnx`) |
+| `AI_WAF_MODEL_DIR` | `null` | Directory containing `waf_manifest.json` (`soup_server` or `onnx`) |
 | `AI_WAF_RULES_DIR` | `rules` | Directory containing IP, request signature, and response leak rules |
 | `AI_WAF_ADMIN_TOKEN` | `null` | Optional shared secret checked against `X-Admin-Token` header |
 | `AI_WAF_TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` in reverse-proxy mode |

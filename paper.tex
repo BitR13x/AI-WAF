@@ -3,7 +3,7 @@
 
 V~praktické části této práce navrhujeme, analyzujeme a~implementujeme vícevrstvý obranný systém pro ochranu webových aplikací provozovaných na~linuxovém serveru. Nejprve představíme cílovou zranitelnou webovou aplikaci a~zavedení automatizované statické analýzy v~procesu kontinuální integrace (CI/CD). Následně detailně popíšeme modulární architekturu hybridního systému \textbf{AI-WAF} (\url{https://github.com/BitR13x/AI-WAF}), který propojuje síťové filtrování IP adres, kanonickou normalizaci vstupů, přednahranou detekci signatur a~úniku informací, klasifikaci škodlivých požadavků pomocí strojového učení a~strukturovanou telemetrii v~reálném čase.
 
-\section{Analýza cílové zranitelné aplikace a bezpečnosti v CI/CD}
+\section{Analýza cílové zranitelné aplikace a~bezpečnosti v~CI/CD}
 
 \subsection{Cílová webová aplikace quechall}
 
@@ -134,7 +134,7 @@ add rule inet ai_waf input ip saddr @blacklist_v4 drop
 
 Na~normalizovaných datech pracuje modul \texttt{SignatureInspector} (\texttt{src/ai\_waf/inspectors/signatures.py}). Všechny sady pravidel ze složek \texttt{rules/request/agents}, \texttt{rules/request/url} a~\texttt{rules/request/body} jsou třídou \texttt{SignatureRuleSet} načteny do paměti pouze při inicializaci či znovunačtení (s~odolností vůči koncům řádků CRLF i~chybějícímu poslednímu zalomení řádku) a~deduplikovány bez ohledu na~velikost písmen. Pro rychlé vyhledávání je sestaven automat Aho-Corasickovy metody (pokud je dostupná knihovna \texttt{pyahocorasick}), případně sada sdružených regulárních výrazů po blocích (\texttt{chunk\_size = 250}). Kontroluje se přítomnost a~čistota hlavičky \texttt{User-Agent}, známé cesty LFI, SSRF a~zakázané soubory v~URI i~podpisové řetězce webových shellů a~systémových příkazů v~těle požadavku. Stejným mechanismem přednahraných pravidel v~paměti pracuje i~\texttt{ResponseLeakInspector} (\texttt{src/ai\_waf/inspectors/response\_leak.py}), který chrání před únikem SQL, PHP, Java či IIS chybových hlášení v~textových odpovědích (\texttt{rules/response/errors}).
 
-\section{Detekce útoků pomocí strojového učení a modelu Heretic}
+\section{Detekce útoků pomocí strojového učení a~modelu Heretic}
 
 \subsection{Tvorba a~vyvažování datových sad}
 
@@ -214,7 +214,7 @@ Posledním krokem před exportem modelu je kalibrace rozhodovacího prahu funkc�
 
 \subsection{Abstrakce AI backendů a~produkční nasazení přes ONNX a~SoupServerBackend}
 
-Aby produkční proxy nebyla svázána s~jediným inferenčním enginem ani náchylná k~chybám při načítání souborů, zavádí \texttt{AIClassifierInspector} (\texttt{src/ai\_waf/inspectors/ai\_classifier.py}) samopopisný kontrakt \texttt{ModelManifest} ukládaný v~souboru \texttt{manifest.json}. Tím byly odstraněny nespolehlivé heuristiky pracující s~výpisem adresářů i~nebezpečná deserializace \texttt{torch.load} bez omezení vah. Kontrakt sjednocuje tři výměnné backendy:
+Aby produkční proxy nebyla svázána s~jediným inferenčním enginem ani náchylná k~chybám při načítání souborů, zavádí \texttt{AIClassifierInspector} (\texttt{src/ai\_waf/inspectors/ai\_classifier.py}) samopopisný kontrakt \texttt{ModelManifest} ukládaný v~souboru \texttt{waf\_manifest.json}. Tím byly odstraněny nespolehlivé heuristiky pracující s~výpisem adresářů i~nebezpečná deserializace \texttt{torch.load} bez omezení vah. Kontrakt sjednocuje tři výměnné backendy:
 
 \begin{itemize}
     \item \texttt{SoupServerBackend}: Odesílá dotazy na~OpenAI-kompatibilní rozhraní \texttt{/v1/chat/completions} provozované příkazem \texttt{soup serve}, vynucuje deterministický JSON výstup (\texttt{temperature = 0.0}), bezpečně odstraňuje případné bloky Markdown a~mapuje predikovanou třídu a~jistotu na~vektor pravděpodobností.
@@ -224,7 +224,7 @@ Aby produkční proxy nebyla svázána s~jediným inferenčním enginem ani nác
 
 Zásadním zlepšením oproti původní verzi je sjednocení formátu vstupu funkcí \texttt{format\_classifier\_input()} do tvaru \texttt{[METHOD] ... [URI] ... [BODY] ...} a~explicitní evidence legitimních tříd (\texttt{benign\_labels}). Tím byla odstraněna chyba starší implementace, kdy byly legitimní \texttt{POST} požadavky chybně blokovány, protože kontrola třídy \texttt{goodqueries} probíhala pouze ve větvi pro \texttt{GET}. Pro snížení latence využívá \texttt{AIClassifierInspector} vláknově bezpečnou LRU mezipaměť (\texttt{ai\_cache\_size = 2048}) pro požadavky \texttt{GET} bez těla, přeskakuje binární obsah a~kořenovou cestu \texttt{/} a~v~případě výpadku či vypršení časového limitu backendu přechází do režimu \uv{fail-open}, aby nezpůsobil nedostupnost chráněné aplikace.
 
-\section{Logování, telemetrie a experimentální vyhodnocení}
+\section{Logování, telemetrie a~experimentální vyhodnocení}
 
 \subsection{Strukturované auditní logování a~redakce citlivých dat}
 

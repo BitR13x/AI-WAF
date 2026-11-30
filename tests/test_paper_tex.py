@@ -156,12 +156,11 @@ def test_paper_tex_latex_escaping_braces_and_typography():
     assert " - " not in prose, "Use '--' en-dash instead of ' - ' in Czech prose"
     assert "–" not in prose, "Use '--' instead of raw Unicode en-dash in LaTeX prose"
 
-    # Non-breaking spaces (~) after single-letter Czech prepositions/conjunctions in prose
+    # Non-breaking spaces (~) after single-letter Czech prepositions/conjunctions in prose (including headings)
     assert "~" in prose
-    prose_text = re.sub(r"\\(?:chapter|section)\{[^}]*\}", "", no_math)
-    prose_text = re.sub(r"\\texttt\{(?:[^{}]|\{[^{}]*\})*\}", "", prose_text)
+    prose_text = re.sub(r"\\texttt\{(?:[^{}]|\{[^{}]*\})*\}", "", no_math)
     prose_text = re.sub(r"\\[a-zA-Z]+\*?(?:\[[^\]]*\])?", " ", prose_text)
-    dangling = re.findall(r"(?:^|\s)([vszkouiaVSZKOUIA]) (?=[A-Za-zÁČĎÉĚÍŇÓŘŠŤÚŮÝŽáčďéěíňóřšťúůýž0-9\\])", prose_text)
+    dangling = re.findall(r"(?:^|[\s{(])([vszkouiaVSZKOUIA]) (?=[A-Za-zÁČĎÉĚÍŇÓŘŠŤÚŮÝŽáčďéěíňóřšťúůýž0-9\\])", prose_text)
     assert not dangling, f"Found single-letter Czech prepositions/conjunctions without '~': {dangling}"
 
 
@@ -169,10 +168,10 @@ def test_paper_tex_covers_modular_architecture_and_math():
     tex = _read_tex()
 
     expected_sections = (
-        r"\section{Analýza cílové zranitelné aplikace a bezpečnosti v CI/CD}",
+        r"\section{Analýza cílové zranitelné aplikace a~bezpečnosti v~CI/CD}",
         r"\section{Architektura navrženého obranného systému AI-WAF}",
-        r"\section{Detekce útoků pomocí strojového učení a modelu Heretic}",
-        r"\section{Logování, telemetrie a experimentální vyhodnocení}",
+        r"\section{Detekce útoků pomocí strojového učení a~modelu Heretic}",
+        r"\section{Logování, telemetrie a~experimentální vyhodnocení}",
         r"\chapter{Závěr}",
     )
     positions = [tex.index(sec) for sec in expected_sections]
@@ -200,6 +199,7 @@ def test_paper_tex_covers_modular_architecture_and_math():
         r"greedy\_soup",
         "ONNX",
         "SoupServerBackend",
+        r"waf\_manifest.json",
         r"calibrate\_threshold\_for\_fpr",
         "StructuredAuditLogger",
         "/metrics",
