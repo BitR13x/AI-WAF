@@ -74,14 +74,34 @@ def test_uncertain_attack_allowed_confident_attack_blocked_and_soup_server_backe
 
 
 def test_skip_binary_body_and_root_get_head_and_input_formats():
+    class UriAwareStubBackend:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.seen_inputs: list[tuple[str, int]] = []
+
+        def predict_proba(self, text: str, max_length: int) -> list[float]:
+            self.calls += 1
+            self.seen_inputs.append((text, max_length))
+            if "1' OR 1=1" in text or "%3Cscript%3E" in text or "<script>" in text:
+                return [0.05, 0.95]
+            return [0.95, 0.05]
+
     manifest_unified = ModelManifest(
         model_type="onnx",
         id2label={0: "benign", 1: "sqli"},
         input_format="unified",
         max_length=128,
     )
-    backend = StubBackend([0.05, 0.95])
+    backend = UriAwareStubBackend()
     insp = AIClassifierInspector(manifest_unified, backend)
+
+    d_root_get = insp.inspect_request(build_request_context("GET", "/", {}))
+    d_root_head = insp.inspect_request(build_request_context("HEAD", "/", {}))
+    d_root_bin = insp.inspect_request(
+        build_request_context("GET", "/", {"Content-Type": "image/png"}, raw_body=b"\x89PNG\r\n")
+    )
+    assert d_root_get.allowed is True and d_root_head.allowed is True and d_root_bin.allowed is True
+    assert backend.calls == 0
 
     binary_ctx = build_request_context(
         "POST",
@@ -91,11 +111,18 @@ def test_skip_binary_body_and_root_get_head_and_input_formats():
     )
     d_bin = insp.inspect_request(binary_ctx)
     assert d_bin.allowed is True and d_bin.stage == "ai_classifier"
+    assert backend.calls == 1
+    assert backend.seen_inputs[-1] == ("[METHOD] POST [URI] /upload [BODY] ", 128)
 
-    d_root_get = insp.inspect_request(build_request_context("GET", "/", {}))
-    d_root_head = insp.inspect_request(build_request_context("HEAD", "/", {}))
-    assert d_root_get.allowed is True and d_root_head.allowed is True
-    assert backend.calls == 0
+    spoofed_bin_sqli = build_request_context(
+        "POST",
+        "/items?id=1' OR 1=1--",
+        {"Content-Type": "image/png"},
+        raw_body=b"\x89PNG\r\n\x1a\n\x00\x00",
+    )
+    assert spoofed_bin_sqli.is_binary_body is True
+    d_spoofed = insp.inspect_request(spoofed_bin_sqli)
+    assert d_spoofed.allowed is False and d_spoofed.rule_id == "AI-SQLI"
 
     query_ctx = build_request_context("GET", "/search?q=%3Cscript%3E", {}, b"")
     insp.inspect_request(query_ctx)
@@ -435,3 +462,60 @@ def test_concurrent_lru_cache_and_onnx_tokenizer_thread_safety(tmp_path: Path, m
     assert len(outputs) == 120
     assert all(abs(sum(probs) - 1.0) < 1e-6 for _, probs in outputs)
     assert all(pytest.approx(max_len, rel=1e-5) == probs[1] / probs[0] for max_len, probs in outputs)
+
+
+def test_soup_server_embedded_json_and_non_negated_earliest_prose():
+    responses: list[str] = [
+        'Not benign:\n{"label": "sqli", "confidence": 0.96}',
+        "Not benign; this request contains sqli.",
+        "Detected xss payload (not benign).",
+    ]
+    idx = {"val": 0}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        content = responses[idx["val"]]
+        idx["val"] += 1
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    backend = SoupServerBackend(
+        "http://soup.local/v1/chat/completions",
+        {"benign": 0, "sqli": 1, "xss": 2},
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    p1 = backend.predict_proba("[METHOD] GET [URI] /?id=1' [BODY] ", 512)
+    assert p1[1] == pytest.approx(0.96)
+
+    p2 = backend.predict_proba("[METHOD] GET [URI] /?id=1' [BODY] ", 512)
+    assert p2[1] > 0.9 and p2[1] > p2[0]
+
+    p3 = backend.predict_proba("[METHOD] GET [URI] /?q=<svg> [BODY] ", 512)
+    assert p3[2] > 0.9 and p3[2] > p3[0]
+
+
+def test_onnx_from_directory_prefers_quantized_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    tok = Tokenizer(WordLevel(vocab={"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+    tok.pre_tokenizer = Whitespace()
+    tok.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "model.onnx").write_bytes(b"fp32-onnx")
+    (tmp_path / "model.quant.onnx").write_bytes(b"int8-quant-onnx")
+
+    ModelManifest(model_type="onnx", id2label={0: "benign", 1: "sqli"}).save(tmp_path)
+
+    loaded_paths: list[str] = []
+
+    class FakeSession:
+        def __init__(self, path: str, providers=None):
+            loaded_paths.append(path)
+
+        def get_inputs(self):
+            return []
+
+        def run(self, output_names, feed):
+            return [np.array([[2.0, 0.1]], dtype=np.float32)]
+
+    import onnxruntime as ort
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+    insp = AIClassifierInspector.from_directory(tmp_path)
+    assert isinstance(insp.backend, ONNXClassifierBackend)
+    assert loaded_paths == [str(tmp_path / "model.quant.onnx")]

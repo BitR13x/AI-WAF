@@ -75,8 +75,13 @@ Runtime configuration is loaded from `config/waf.yaml` (or `AI_WAF_CONFIG`) and 
 | `AI_WAF_ENABLE_AI` | `false` | Enable AI classifier stage (requires `AI_WAF_MODEL_DIR`) |
 | `AI_WAF_MODEL_DIR` | `null` | Directory containing `waf_manifest.json` (`soup_server` or `onnx`) |
 | `AI_WAF_RULES_DIR` | `rules` | Directory containing IP, request signature, and response leak rules |
-| `AI_WAF_ADMIN_TOKEN` | `null` | Optional shared secret checked against `X-Admin-Token` header |
+| `AI_WAF_ADMIN_TOKEN` | `null` | Shared secret checked via `X-Admin-Token` (required for non-loopback `/admin/*` & `/stats`; Compose defaults to `change-me-in-prod`) |
 | `AI_WAF_TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` in reverse-proxy mode |
+| `AI_WAF_ENABLE_FORWARD_AUTH` | `true` | Expose the `/inspect` ForwardAuth endpoint |
+| `AI_WAF_MAX_BODY_BYTES` | `10485760` | Maximum request body bytes buffered before returning `413 Content Too Large` |
+| `AI_WAF_MAX_RESPONSE_BYTES` | `52428800` | Maximum text upstream response bytes buffered for leak inspection |
+
+> **Admin Access Control:** When `AI_WAF_ADMIN_TOKEN` is unset, `/admin/blocking`, `/admin/reload`, and `/stats` are restricted to direct loopback peers (`127.0.0.1` / `::1`) and return `403` otherwise. Set `AI_WAF_ADMIN_TOKEN` (and override `change-me-in-prod` in `deploy/docker-compose.yml`) before allowing remote admin access via `X-Admin-Token`.
 
 Switch between **blocking** and **detect-only** mode at runtime without restarting:
 
@@ -133,12 +138,15 @@ location / {
 location = /_ai_waf_inspect {
     internal;
     proxy_pass http://127.0.0.1:9999/inspect;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
     proxy_set_header X-Forwarded-Method $request_method;
     proxy_set_header X-Forwarded-Uri $request_uri;
     proxy_set_header X-Forwarded-For $remote_addr;
-    proxy_set_header Content-Length $content_length;
 }
 ```
+
+> **Note:** Nginx `auth_request` subrequests do not forward request bodies and therefore inspect URI and headers only; use Traefik/Envoy `ForwardAuth` or AI-WAF standalone reverse-proxy mode when request body inspection is required.
 
 ---
 

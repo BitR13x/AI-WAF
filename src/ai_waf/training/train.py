@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import random
 from typing import Any
 
 import numpy as np
 
-from ai_waf.inspectors.ai_classifier import DEFAULT_BENIGN_LABELS, ModelManifest
+from ai_waf.inspectors.ai_classifier import DEFAULT_BENIGN_LABELS, InputFormat, ModelManifest
 from ai_waf.training.datasets import (
     WAFSample,
+    _cap_samples_per_class,
     build_label_mapping,
+    canonicalize_sample_text,
     fetch_missing_datasets,
     load_attack_dir,
     load_legacy_fwaf_dir,
@@ -61,6 +66,9 @@ class TrainingConfig:
     max_fpr: float = 0.01
     seed: int = 42
     export_type: str = "onnx"
+    max_samples_per_class: int | None = 10000
+    input_format: InputFormat = "unified"
+    quantize_int8: bool = False
 
 
 def _build_torch_dataset(encodings: dict[str, Any], labels: list[int]) -> Any:
@@ -83,41 +91,107 @@ def _build_torch_dataset(encodings: dict[str, Any], labels: list[int]) -> Any:
     return _WAFTextDataset()
 
 
-def load_combined_samples(data_dir: Path, fetch_missing: bool = False) -> list[WAFSample]:
+def load_combined_samples(
+    data_dir: Path,
+    fetch_missing: bool = False,
+    max_samples_per_class: int | None = None,
+    seed: int = 42,
+    input_format: InputFormat | None = None,
+) -> list[WAFSample]:
     """Load fwaf-dataset and attack-datasets deterministically from data_dir."""
     if fetch_missing:
         fetch_missing_datasets(data_dir=data_dir)
     samples: list[WAFSample] = []
     samples.extend(load_legacy_fwaf_dir(data_dir / "fwaf-dataset"))
     samples.extend(load_attack_dir(data_dir / "attack-datasets"))
+    if input_format is not None:
+        samples = [
+            WAFSample(
+                text=canonicalize_sample_text(sample.text, input_format=input_format),
+                label=sample.label,
+                source=sample.source,
+            )
+            for sample in samples
+        ]
+    if max_samples_per_class is not None:
+        samples = _cap_samples_per_class(
+            samples,
+            max_per_class=max_samples_per_class,
+            seed=seed,
+            shuffle=True,
+        )
     return samples
+
+
+def stratified_train_val_split(
+    samples: Sequence[WAFSample],
+    val_split: float = 0.2,
+    seed: int = 42,
+) -> tuple[list[WAFSample], list[WAFSample]]:
+    """Split samples proportionally per class label into deterministic train and validation lists."""
+    if not samples:
+        raise ValueError("Cannot split empty samples")
+    if not 0.0 <= val_split < 1.0:
+        raise ValueError(f"val_split must be in [0.0, 1.0), got {val_split}")
+
+    grouped: dict[str, list[WAFSample]] = defaultdict(list)
+    for sample in samples:
+        grouped[sample.label].append(sample)
+
+    rng = random.Random(seed)
+    train_samples: list[WAFSample] = []
+    val_samples: list[WAFSample] = []
+
+    for label in sorted(grouped.keys()):
+        bucket = list(grouped[label])
+        rng.shuffle(bucket)
+        if val_split == 0.0 or len(bucket) == 1:
+            train_samples.extend(bucket)
+            continue
+        val_count = max(1, int(round(len(bucket) * val_split)))
+        val_count = min(val_count, len(bucket) - 1)
+        val_samples.extend(bucket[:val_count])
+        train_samples.extend(bucket[val_count:])
+
+    if not val_samples:
+        val_samples = list(train_samples)
+
+    rng.shuffle(train_samples)
+    rng.shuffle(val_samples)
+    return train_samples, val_samples
 
 
 def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
     """Fine-tune a transformer sequence classifier, apply greedy soup, calibrate threshold, and export."""
+    if config.export_type not in {"onnx", "safetensors"}:
+        raise ValueError(
+            f"Unsupported export_type: {config.export_type!r}; expected 'onnx' or 'safetensors'"
+        )
+
     import torch
     from torch.optim import AdamW
     from torch.utils.data import DataLoader
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
     torch.manual_seed(config.seed)
-    rng = np.random.default_rng(config.seed)
     device = select_device()
 
-    samples = load_combined_samples(config.data_dir, fetch_missing=True)
+    samples = load_combined_samples(
+        config.data_dir,
+        fetch_missing=True,
+        max_samples_per_class=config.max_samples_per_class,
+        seed=config.seed,
+        input_format=config.input_format,
+    )
     if not samples:
         raise ValueError(f"No training samples found under {config.data_dir}")
 
     label2id, id2label = build_label_mapping(samples)
-    indices = np.arange(len(samples))
-    rng.shuffle(indices)
-    split_idx = max(1, int(len(indices) * (1.0 - config.val_split)))
-    train_idx, val_idx = indices[:split_idx], indices[split_idx:]
-    if val_idx.size == 0:
-        val_idx = train_idx
-
-    train_samples = [samples[int(i)] for i in train_idx]
-    val_samples = [samples[int(i)] for i in val_idx]
+    train_samples, val_samples = stratified_train_val_split(
+        samples,
+        val_split=config.val_split,
+        seed=config.seed,
+    )
 
     tokenizer = AutoTokenizer.from_pretrained(config.base_model)
     train_enc = tokenizer(
@@ -223,15 +297,16 @@ def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
         benign_indices=benign_indices,
     )
 
-    export_type = config.export_type if config.export_type in {"onnx", "safetensors"} else "onnx"
     return export_waf_bundle(
         output_dir=config.output_dir,
         id2label=id2label,
-        model_type=export_type,  # type: ignore[arg-type]
+        model_type=config.export_type,  # type: ignore[arg-type]
         threshold=threshold,
         max_length=config.max_length,
+        input_format=config.input_format,
         base_model=config.base_model,
         model=model,
         tokenizer=tokenizer,
         metrics=final_metrics,
+        quantize_int8=config.quantize_int8,
     )

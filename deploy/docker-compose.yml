@@ -15,7 +15,7 @@ services:
       - AI_WAF_ENABLE_AI=${AI_WAF_ENABLE_AI:-false}
       - AI_WAF_RULES_DIR=/app/rules
       - AI_WAF_BLOCK_TEMPLATE_PATH=/app/page/error.html
-      - AI_WAF_ADMIN_TOKEN=${AI_WAF_ADMIN_TOKEN:-}
+      - AI_WAF_ADMIN_TOKEN=${AI_WAF_ADMIN_TOKEN:-change-me-in-prod}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

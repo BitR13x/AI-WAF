@@ -28,6 +28,8 @@ InputFormat = Literal["unified", "url_only"]
 DEFAULT_BENIGN_LABELS: frozenset[str] = frozenset({"benign", "goodqueries"})
 DEFAULT_BASE_MODEL = "heretic-org/Qwen3-4B-Instruct-2507-heretic"
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+_EMBEDDED_JSON_RE = re.compile(r"\{[^{}]*\}")
+_NEGATED_PREFIX_RE = re.compile(r"(?:^|\W)(?:not|no)\s+$")
 
 
 def _softmax(logits: Sequence[float] | np.ndarray) -> list[float]:
@@ -126,10 +128,14 @@ class ONNXClassifierBackend:
         import onnxruntime as ort
         from tokenizers import Tokenizer
 
+        resolved_model = model_path
+        if model_path.is_dir():
+            quant_path = model_path / "model.quant.onnx"
+            resolved_model = quant_path if quant_path.is_file() else (model_path / "model.onnx")
         resolved_tokenizer = tokenizer_path / "tokenizer.json" if tokenizer_path.is_dir() else tokenizer_path
         self._tokenizer = Tokenizer.from_file(str(resolved_tokenizer))
         self._tokenizer_lock = threading.Lock()
-        self._session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+        self._session = ort.InferenceSession(str(resolved_model), providers=["CPUExecutionProvider"])
         self._input_names = {inp.name for inp in self._session.get_inputs()}
 
     def predict_proba(self, text: str, max_length: int) -> list[float]:
@@ -215,6 +221,27 @@ class SoupServerBackend:
         self.model = model
         self._client = client if client is not None else httpx.Client(timeout=timeout)
 
+    def _parse_json_prediction(self, parsed: Any) -> tuple[int, float] | None:
+        if not isinstance(parsed, dict) or "label" not in parsed:
+            return None
+        raw_label_val = parsed["label"]
+        if not isinstance(raw_label_val, str):
+            raise ValueError(f"Invalid label in soup server response: {raw_label_val!r}")
+        raw_label = raw_label_val.strip().lower()
+        if raw_label not in self._lower_label2id:
+            return None
+        raw_conf = parsed.get("confidence", 0.95)
+        if raw_conf is None or isinstance(raw_conf, bool):
+            raise ValueError(f"Invalid confidence in soup server response: {raw_conf!r}")
+        try:
+            conf_val = float(raw_conf)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid confidence in soup server response: {raw_conf!r}") from exc
+        if not math.isfinite(conf_val):
+            raise ValueError(f"Non-finite confidence in soup server response: {raw_conf!r}")
+        confidence = min(1.0, max(0.0, conf_val))
+        return self._lower_label2id[raw_label], confidence
+
     def _resolve_label_and_confidence(self, content: str) -> tuple[int, float]:
         cleaned = _CODE_FENCE_RE.sub("", content.strip()).strip()
         try:
@@ -222,31 +249,34 @@ class SoupServerBackend:
         except json.JSONDecodeError:
             parsed = None
 
-        if isinstance(parsed, dict) and "label" in parsed:
-            raw_label_val = parsed["label"]
-            if not isinstance(raw_label_val, str):
-                raise ValueError(f"Invalid label in soup server response: {raw_label_val!r}")
-            raw_label = raw_label_val.strip().lower()
-            if raw_label in self._lower_label2id:
-                raw_conf = parsed.get("confidence", 0.95)
-                if raw_conf is None or isinstance(raw_conf, bool):
-                    raise ValueError(f"Invalid confidence in soup server response: {raw_conf!r}")
-                try:
-                    conf_val = float(raw_conf)
-                except (TypeError, ValueError) as exc:
-                    raise ValueError(f"Invalid confidence in soup server response: {raw_conf!r}") from exc
-                if not math.isfinite(conf_val):
-                    raise ValueError(f"Non-finite confidence in soup server response: {raw_conf!r}")
-                confidence = min(1.0, max(0.0, conf_val))
-                return self._lower_label2id[raw_label], confidence
+        resolved = self._parse_json_prediction(parsed)
+        if resolved is not None:
+            return resolved
+
+        for json_match in _EMBEDDED_JSON_RE.finditer(cleaned):
+            try:
+                embedded = json.loads(json_match.group(0))
+            except json.JSONDecodeError:
+                continue
+            resolved = self._parse_json_prediction(embedded)
+            if resolved is not None:
+                return resolved
 
         lowered = cleaned.lower()
         if lowered in self._lower_label2id:
             return self._lower_label2id[lowered], 0.95
 
+        candidates: list[tuple[int, int, str]] = []
         for label in self._sorted_labels:
-            if re.search(rf"(?<!\w){re.escape(label)}(?!\w)", lowered):
-                return self._lower_label2id[label], 0.95
+            for match in re.finditer(rf"(?<!\w){re.escape(label)}(?!\w)", lowered):
+                if _NEGATED_PREFIX_RE.search(lowered[: match.start()]):
+                    continue
+                candidates.append((match.start(), -len(label), label))
+
+        if candidates:
+            candidates.sort()
+            best_label = candidates[0][2]
+            return self._lower_label2id[best_label], 0.95
 
         raise ValueError(f"Unrecognized soup server response: {content!r}")
 
@@ -336,7 +366,8 @@ class AIClassifierInspector:
         backend: ClassifierBackend
 
         if manifest.model_type == "onnx":
-            model_path = model_dir / "model.onnx"
+            quant_path = model_dir / "model.quant.onnx"
+            model_path = quant_path if quant_path.is_file() else (model_dir / "model.onnx")
             if not model_path.is_file():
                 onnx_files = sorted(model_dir.glob("*.onnx"))
                 if not onnx_files:
@@ -361,9 +392,7 @@ class AIClassifierInspector:
         return cls(manifest=manifest, backend=backend, cache_size=cache_size)
 
     def _should_skip(self, ctx: RequestContext) -> bool:
-        if ctx.is_binary_body:
-            return True
-        return ctx.method.upper() in {"GET", "HEAD"} and ctx.raw_path == "/" and not ctx.raw_body
+        return ctx.method.upper() in {"GET", "HEAD"} and ctx.raw_path == "/" and not ctx.normalized_body
 
     def _format_input(self, ctx: RequestContext) -> str:
         if self.manifest.input_format == "url_only":

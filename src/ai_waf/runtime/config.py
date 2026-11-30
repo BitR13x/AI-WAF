@@ -21,9 +21,12 @@ _ENV_FIELD_SPECS: dict[str, tuple[str, str]] = {
     "AI_WAF_ENABLE_SIGNATURES": ("enable_signatures", "bool"),
     "AI_WAF_ENABLE_AI": ("enable_ai", "bool"),
     "AI_WAF_ENABLE_RESPONSE_LEAK": ("enable_response_leak", "bool"),
+    "AI_WAF_ENABLE_FORWARD_AUTH": ("enable_forward_auth", "bool"),
     "AI_WAF_ENFORCE_WHITELIST": ("enforce_whitelist", "bool"),
     "AI_WAF_REQUIRE_USER_AGENT": ("require_user_agent", "bool"),
     "AI_WAF_TRUST_PROXY_HEADERS": ("trust_proxy_headers", "bool"),
+    "AI_WAF_MAX_BODY_BYTES": ("max_body_bytes", "int"),
+    "AI_WAF_MAX_RESPONSE_BYTES": ("max_response_bytes", "int"),
     "AI_WAF_MODEL_DIR": ("model_dir", "opt_str"),
     "AI_WAF_RULES_DIR": ("rules_dir", "str"),
     "AI_WAF_BLOCK_TEMPLATE_PATH": ("block_template_path", "str"),
@@ -56,9 +59,12 @@ class WAFConfig(BaseModel):
     enable_signatures: bool = True
     enable_ai: bool = False
     enable_response_leak: bool = True
+    enable_forward_auth: bool = True
     enforce_whitelist: bool = False
     require_user_agent: bool = True
     trust_proxy_headers: bool = False
+    max_body_bytes: int = 10 * 1024 * 1024
+    max_response_bytes: int = 50 * 1024 * 1024
     model_dir: Path | None = None
     rules_dir: Path = Path("rules")
     block_template_path: Path = Path("page/error.html")
@@ -81,6 +87,13 @@ class WAFConfig(BaseModel):
     def _empty_token_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
             return None
+        return value
+
+    @field_validator("max_body_bytes", "max_response_bytes")
+    @classmethod
+    def _non_negative_limit(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError(f"Byte limit must be non-negative, got {value}")
         return value
 
 

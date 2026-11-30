@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import hmac
+import ipaddress
 import logging
 import time
 from typing import Any
+import uuid
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, StrictBool
 
@@ -68,6 +70,15 @@ _TEXT_MEDIA_TYPES = frozenset(
         "application/x-javascript",
         "application/ecmascript",
         "application/xhtml+xml",
+    }
+)
+_LOOPBACK_ADMIN_HOSTS = frozenset(
+    {
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "localhost",
+        "testclient",
     }
 )
 
@@ -139,12 +150,119 @@ def _extract_client_ip(request: Request, trust_proxy_headers: bool = False) -> s
     return "127.0.0.1"
 
 
+def _is_loopback_peer(request: Request) -> bool:
+    if request.client is None or not request.client.host:
+        return False
+    host = request.client.host.strip().lower()
+    if host in _LOOPBACK_ADMIN_HOSTS:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped.is_loopback
+    return addr.is_loopback
+
+
 def _require_admin_token(request: Request, config: WAFConfig) -> None:
-    if not config.admin_token:
+    if config.admin_token:
+        provided = request.headers.get("x-admin-token", "")
+        if not provided or not hmac.compare_digest(provided, config.admin_token):
+            raise HTTPException(status_code=401, detail="Unauthorized")
         return
-    provided = request.headers.get("x-admin-token", "")
-    if not provided or not hmac.compare_digest(provided, config.admin_token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    if not _is_loopback_peer(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Admin endpoints require X-Admin-Token for non-loopback clients",
+        )
+
+
+def _extract_raw_path(request: Request, full_path: str = "") -> str:
+    raw_path_bytes = request.scope.get("raw_path")
+    if isinstance(raw_path_bytes, bytes) and raw_path_bytes:
+        target_path = raw_path_bytes.decode("latin-1").split("?", 1)[0]
+    elif isinstance(raw_path_bytes, str) and raw_path_bytes:
+        target_path = raw_path_bytes.split("?", 1)[0]
+    else:
+        target_path = request.url.path or ("/" + full_path.lstrip("/"))
+    if not target_path.startswith("/"):
+        target_path = "/" + target_path
+
+    query_bytes = request.scope.get("query_string")
+    if isinstance(query_bytes, bytes):
+        query_str = query_bytes.decode("latin-1")
+    else:
+        query_str = request.url.query
+    return f"{target_path}?{query_str}" if query_str else target_path
+
+
+async def _read_bounded_chunks(
+    chunks_iter: AsyncIterator[bytes],
+    content_length: str | None,
+    max_bytes: int,
+) -> bytes | None:
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            return None
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in chunks_iter:
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_bounded_body(request: Request, max_bytes: int) -> bytes | None:
+    """Read request body up to max_bytes, returning None if the payload exceeds the limit."""
+    return await _read_bounded_chunks(
+        request.stream(),
+        request.headers.get("content-length"),
+        max_bytes,
+    )
+
+
+async def _read_bounded_response(upstream_resp: httpx.Response, max_bytes: int) -> bytes | None:
+    """Read upstream response bytes up to max_bytes, returning None if oversized."""
+    return await _read_bounded_chunks(
+        upstream_resp.aiter_bytes(),
+        upstream_resp.headers.get("content-length"),
+        max_bytes,
+    )
+
+
+def _apply_proxy_response_headers(
+    response: Response,
+    header_items: Sequence[tuple[str, str]],
+    request_id: str,
+    final_decision: Decision,
+    combined_trace: Sequence[Decision],
+) -> None:
+    for key, value in header_items:
+        if key.lower() not in _RESPONSE_HOP_HEADERS:
+            response.headers.append(key, value)
+    response.headers["X-Request-ID"] = request_id
+    logged_rule = _first_logged_rule_id(final_decision, list(combined_trace))
+    if final_decision.action == "log_only" and logged_rule:
+        response.headers["X-WAF-Logged-Rule-ID"] = logged_rule
+
+
+def _payload_too_large_response(request: Request) -> Response:
+    req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    return JSONResponse(
+        status_code=413,
+        content={"detail": "Content Too Large", "request_id": req_id},
+        headers={"X-Request-ID": req_id},
+    )
 
 
 def _wants_json_response(request: Request) -> bool:
@@ -274,7 +392,8 @@ def create_app(
         )
 
     @app.get("/stats")
-    async def stats() -> JSONResponse:
+    async def stats(request: Request) -> JSONResponse:
+        _require_admin_token(request, config)
         return JSONResponse(content=active_metrics.snapshot())
 
     @app.get("/admin/blocking")
@@ -306,7 +425,9 @@ def create_app(
         }
 
     async def inspect_forward_auth(request: Request) -> Response:
-        raw_body = await request.body()
+        raw_body = await _read_bounded_body(request, config.max_body_bytes)
+        if raw_body is None:
+            return _payload_too_large_response(request)
         forwarded_method = request.headers.get("x-forwarded-method") or request.method
         forwarded_uri = request.headers.get("x-forwarded-uri") or "/"
         ctx = build_request_context(
@@ -338,11 +459,14 @@ def create_app(
             headers=headers,
         )
 
-    app.add_api_route("/inspect", inspect_forward_auth, methods=_PROXY_METHODS)
+    if config.enable_forward_auth:
+        app.add_api_route("/inspect", inspect_forward_auth, methods=_PROXY_METHODS)
 
     async def reverse_proxy(request: Request, full_path: str = "") -> Response:
-        raw_body = await request.body()
-        raw_path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+        raw_body = await _read_bounded_body(request, config.max_body_bytes)
+        if raw_body is None:
+            return _payload_too_large_response(request)
+        raw_path = _extract_raw_path(request, full_path)
         client_ip = _extract_client_ip(
             request, trust_proxy_headers=config.trust_proxy_headers
         )
@@ -366,9 +490,7 @@ def create_app(
             )
             return _build_block_response(request, config, ctx, req_decision, active_audit)
 
-        target_path = request.url.path or ("/" + full_path.lstrip("/"))
-        query_suffix = f"?{request.url.query}" if request.url.query else ""
-        upstream_target = f"{config.upstream_url.rstrip('/')}{target_path}{query_suffix}"
+        upstream_target = f"{config.upstream_url.rstrip('/')}{raw_path}"
         forward_headers = httpx.Headers(
             [
                 (k_str, v_bytes.decode("latin-1"))
@@ -377,21 +499,84 @@ def create_app(
             ]
         )
         forward_headers["X-Request-ID"] = ctx.request_id
-        if "x-forwarded-for" not in forward_headers:
+        peer_ip = request.client.host if (request.client and request.client.host) else "127.0.0.1"
+        if config.trust_proxy_headers:
+            existing_xff = forward_headers.get("x-forwarded-for")
+            if existing_xff:
+                if existing_xff.split(",")[-1].strip() != peer_ip:
+                    forward_headers["X-Forwarded-For"] = f"{existing_xff}, {peer_ip}"
+            else:
+                forward_headers["X-Forwarded-For"] = peer_ip
+        else:
             forward_headers["X-Forwarded-For"] = client_ip
+            if "x-real-ip" in forward_headers:
+                del forward_headers["x-real-ip"]
 
+        upstream_resp: httpx.Response | None = None
+        hand_off_stream = False
+        resp_bytes: bytes | None = None
+        resp_status = 502
+        resp_headers_dict: dict[str, str] = {}
+        resp_header_items: list[tuple[str, str]] = []
         try:
             body_arg = (
                 raw_body
                 if (raw_body or request.method.upper() not in {"GET", "HEAD"})
                 else None
             )
-            upstream_resp = await active_client.request(
+            upstream_req = active_client.build_request(
                 method=request.method,
                 url=upstream_target,
                 headers=forward_headers,
                 content=body_arg,
             )
+            upstream_resp = await active_client.send(upstream_req, stream=True)
+            resp_status = upstream_resp.status_code
+            resp_headers_dict = dict(upstream_resp.headers)
+            resp_header_items = list(upstream_resp.headers.multi_items())
+
+            if not _is_text_like_response(resp_headers_dict):
+                resp_ctx = ResponseContext(
+                    request_id=ctx.request_id,
+                    status_code=resp_status,
+                    headers=resp_headers_dict,
+                    body_text="",
+                )
+                t_resp = time.perf_counter()
+                resp_decision, resp_trace = active_pipeline.evaluate_response(resp_ctx)
+                resp_elapsed_s = time.perf_counter() - t_resp
+                combined_trace = [*req_trace, *resp_trace]
+                final_decision = (
+                    resp_decision
+                    if (not resp_decision.allowed or req_decision.action == "allow")
+                    else req_decision
+                )
+                active_metrics.record(
+                    ctx.method,
+                    final_decision,
+                    trace=combined_trace,
+                    total_latency_s=req_elapsed_s + resp_elapsed_s,
+                )
+                if not resp_decision.allowed:
+                    return _build_block_response(request, config, ctx, resp_decision, active_audit)
+
+                active_upstream = upstream_resp
+
+                async def _stream_binary():
+                    try:
+                        async for chunk in active_upstream.aiter_bytes():
+                            yield chunk
+                    finally:
+                        await active_upstream.aclose()
+
+                stream_resp = StreamingResponse(_stream_binary(), status_code=resp_status)
+                _apply_proxy_response_headers(
+                    stream_resp, resp_header_items, ctx.request_id, final_decision, combined_trace
+                )
+                hand_off_stream = True
+                return stream_resp
+
+            resp_bytes = await _read_bounded_response(upstream_resp, config.max_response_bytes)
         except httpx.HTTPError as exc:
             logger.warning("Upstream request failed for %s: %s", upstream_target, exc)
             active_metrics.record(
@@ -402,16 +587,29 @@ def create_app(
                 content={"detail": "Bad Gateway", "request_id": ctx.request_id},
                 headers={"X-Request-ID": ctx.request_id},
             )
+        finally:
+            if upstream_resp is not None and not hand_off_stream:
+                await upstream_resp.aclose()
 
-        resp_headers_dict = dict(upstream_resp.headers)
-        body_text = (
-            upstream_resp.content.decode("utf-8", errors="replace")
-            if upstream_resp.content and _is_text_like_response(resp_headers_dict)
-            else ""
-        )
+        if resp_bytes is None:
+            logger.warning(
+                "Upstream response exceeded max_response_bytes=%d for %s",
+                config.max_response_bytes,
+                upstream_target,
+            )
+            active_metrics.record(
+                ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
+            )
+            return JSONResponse(
+                status_code=502,
+                content={"detail": "Upstream response too large", "request_id": ctx.request_id},
+                headers={"X-Request-ID": ctx.request_id},
+            )
+
+        body_text = resp_bytes.decode("utf-8", errors="replace") if resp_bytes else ""
         resp_ctx = ResponseContext(
             request_id=ctx.request_id,
-            status_code=upstream_resp.status_code,
+            status_code=resp_status,
             headers=resp_headers_dict,
             body_text=body_text,
         )
@@ -424,7 +622,7 @@ def create_app(
                 ctx,
                 resp_decision,
                 trace=resp_trace,
-                status_code=upstream_resp.status_code,
+                status_code=resp_status,
                 target="response",
             )
 
@@ -445,16 +643,12 @@ def create_app(
             return _build_block_response(request, config, ctx, resp_decision, active_audit)
 
         response = Response(
-            content=upstream_resp.content,
-            status_code=upstream_resp.status_code,
+            content=resp_bytes,
+            status_code=resp_status,
         )
-        for key, value in upstream_resp.headers.multi_items():
-            if key.lower() not in _RESPONSE_HOP_HEADERS:
-                response.headers.append(key, value)
-        response.headers["X-Request-ID"] = ctx.request_id
-        logged_rule = _first_logged_rule_id(final_decision, combined_trace)
-        if final_decision.action == "log_only" and logged_rule:
-            response.headers["X-WAF-Logged-Rule-ID"] = logged_rule
+        _apply_proxy_response_headers(
+            response, resp_header_items, ctx.request_id, final_decision, combined_trace
+        )
 
         return response
 

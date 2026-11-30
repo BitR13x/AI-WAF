@@ -29,6 +29,7 @@ def export_waf_bundle(
     model: Any = None,
     tokenizer: Any = None,
     metrics: Mapping[str, Any] | None = None,
+    quantize_int8: bool = False,
 ) -> ModelManifest:
     """Persist a ModelManifest and optional tokenizer, safetensors, or ONNX model artifacts."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -47,13 +48,13 @@ def export_waf_bundle(
     if tokenizer is not None and hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(str(output_dir))
 
+    onnx_path = output_dir / "model.onnx"
     if model is not None:
         if model_type == "safetensors":
             model.save_pretrained(str(output_dir), safe_serialization=True)
         elif model_type == "onnx":
             import torch
 
-            onnx_path = output_dir / "model.onnx"
             model_cpu = model.to("cpu") if hasattr(model, "to") else model
             if hasattr(model_cpu, "eval"):
                 model_cpu.eval()
@@ -73,6 +74,16 @@ def export_waf_bundle(
                 },
                 opset_version=17,
             )
+
+    if model_type == "onnx" and quantize_int8 and onnx_path.is_file():
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+
+        quant_path = output_dir / "model.quant.onnx"
+        quantize_dynamic(
+            str(onnx_path),
+            str(quant_path),
+            weight_type=QuantType.QInt8,
+        )
 
     if metrics is not None:
         (output_dir / "metrics.json").write_text(

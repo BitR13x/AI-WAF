@@ -9,6 +9,29 @@ IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 
+def _canonical_ip(raw: str) -> IPAddress:
+    """Parse an IP address and unwrap IPv4-mapped IPv6 addresses to IPv4."""
+    addr = ipaddress.ip_address(raw.strip())
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def _canonical_network(raw: str) -> IPNetwork:
+    """Parse a CIDR network and unwrap IPv4-mapped IPv6 networks to IPv4."""
+    net = ipaddress.ip_network(raw.strip(), strict=False)
+    if isinstance(net, ipaddress.IPv6Network):
+        mapped = getattr(net, "ipv4_mapped", None)
+        if mapped is not None:
+            return mapped
+        if net.prefixlen >= 96 and net.network_address.ipv4_mapped is not None:
+            return ipaddress.IPv4Network(
+                (int(net.network_address.ipv4_mapped), net.prefixlen - 96),
+                strict=False,
+            )
+    return net
+
+
 def _load_ip_entries(path: Path | None) -> tuple[set[IPAddress], tuple[IPNetwork, ...]]:
     ips: set[IPAddress] = set()
     networks: list[IPNetwork] = []
@@ -21,9 +44,9 @@ def _load_ip_entries(path: Path | None) -> tuple[set[IPAddress], tuple[IPNetwork
             if not entry:
                 continue
             if "/" in entry:
-                networks.append(ipaddress.ip_network(entry, strict=False))
+                networks.append(_canonical_network(entry))
             else:
-                ips.add(ipaddress.ip_address(entry))
+                ips.add(_canonical_ip(entry))
 
     return ips, tuple(networks)
 
@@ -60,7 +83,7 @@ class IPReputationInspector:
     def inspect_request(self, ctx: RequestContext) -> Decision:
         """Evaluate client IP against whitelist and blacklist rules."""
         try:
-            client_ip = ipaddress.ip_address(ctx.client_ip.strip())
+            client_ip = _canonical_ip(ctx.client_ip)
         except ValueError:
             if self.enforce_whitelist:
                 return Decision(

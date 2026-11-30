@@ -15,6 +15,7 @@ from ai_waf.training.datasets import (
     PUBLIC_DATASET_URLS,
     WAFSample,
     build_label_mapping,
+    canonicalize_sample_text,
     export_soup_alpaca_jsonl,
     fetch_missing_datasets,
     load_attack_dir,
@@ -24,7 +25,13 @@ from ai_waf.training.datasets import (
 from ai_waf.training.evaluate import calibrate_threshold_for_fpr, generate_training_graphs
 from ai_waf.training.export import export_waf_bundle
 from ai_waf.training.soup import greedy_soup, uniform_soup, validate_soup_config
-from ai_waf.training.train import select_device
+from ai_waf.training.train import (
+    TrainingConfig,
+    load_combined_samples,
+    select_device,
+    stratified_train_val_split,
+    train_sequence_classifier,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -226,3 +233,89 @@ def test_cli_and_evaluate_import_without_matplotlib(monkeypatch: pytest.MonkeyPa
         max_fpr=0.01,
     )
     assert 0.5 <= thresh <= 0.99
+
+
+def test_canonicalize_sample_text_unified_alpaca_stratified_split_and_invalid_export(tmp_path: Path):
+    assert (
+        canonicalize_sample_text("/search?q=%27%20OR%201%3D1--")
+        == "[METHOD] GET [URI] /search?q=' OR 1=1-- [BODY] "
+    )
+    assert (
+        canonicalize_sample_text("[METHOD] post [URI] /login [BODY] user=admin%27")
+        == "[METHOD] POST [URI] /login [BODY] user=admin'"
+    )
+    assert canonicalize_sample_text("[METHOD] GET [URI] /a%2Fb [BODY] ", input_format="url_only") == "/a/b"
+
+    raw_samples = [
+        WAFSample("/search?q=%27", "sqli"),
+        WAFSample("/home", "goodqueries"),
+    ]
+    out_path = export_soup_alpaca_jsonl(raw_samples, tmp_path / "canonical.jsonl")
+    records = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert all(rec["input"].startswith("[METHOD] GET [URI] ") and rec["input"].endswith(" [BODY] ") for rec in records)
+    assert any(rec["input"] == "[METHOD] GET [URI] /search?q=' [BODY] " for rec in records)
+
+    # Capping + stratified split preserves minority class proportionally
+    fwaf_dir = tmp_path / "fwaf-dataset"
+    attack_dir = tmp_path / "attack-datasets"
+    fwaf_dir.mkdir(parents=True)
+    attack_dir.mkdir(parents=True)
+    (fwaf_dir / "goodqueries.txt").write_text("\n".join(f"/p/{i}" for i in range(250)), encoding="utf-8")
+    (attack_dir / "sqli.txt").write_text("\n".join(f"' OR {i}={i}" for i in range(78)), encoding="utf-8")
+
+    capped = load_combined_samples(
+        tmp_path,
+        fetch_missing=False,
+        max_samples_per_class=100,
+        seed=42,
+        input_format="unified",
+    )
+    assert sum(1 for s in capped if s.label == "goodqueries") == 100
+    assert sum(1 for s in capped if s.label == "sqli") == 78
+    assert all(s.text.startswith("[METHOD] GET [URI] ") for s in capped)
+
+    train_split, val_split = stratified_train_val_split(capped, val_split=0.2, seed=42)
+    assert sum(1 for s in val_split if s.label == "sqli") == 16
+    assert sum(1 for s in train_split if s.label == "sqli") == 62
+    assert sum(1 for s in val_split if s.label == "goodqueries") == 20
+    assert sum(1 for s in train_split if s.label == "goodqueries") == 80
+    assert TrainingConfig().max_samples_per_class == 10000
+
+    with pytest.raises(ValueError, match="Unsupported export_type"):
+        train_sequence_classifier(TrainingConfig(data_dir=tmp_path, export_type="invalid_format"))
+
+
+def test_export_waf_bundle_quantize_int8_and_notebook_valid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import types
+
+    nbformat = pytest.importorskip("nbformat")
+    nb_path = REPO_ROOT / "notebooks" / "colab_heretic_soup_pipeline.ipynb"
+    nb = nbformat.read(str(nb_path), as_version=4)
+    cell_sources = "\n".join(cell.source for cell in nb.cells)
+    assert "ai-waf[onnx]" not in cell_sources
+    assert "onnxruntime" in cell_sources and "tokenizers" in cell_sources
+    assert "OFFLINE DEMO FALLBACK" in cell_sources
+    assert "quantize_int8=True" in cell_sources
+
+    (tmp_path / "model.onnx").write_bytes(b"fp32-onnx-bytes")
+    quant_calls: list[tuple[str, str, object]] = []
+
+    fake_quant_mod = types.ModuleType("onnxruntime.quantization")
+    fake_quant_mod.QuantType = types.SimpleNamespace(QInt8="QInt8")
+
+    def fake_quantize_dynamic(model_input: str, model_output: str, weight_type=None):
+        quant_calls.append((model_input, model_output, weight_type))
+        Path(model_output).write_bytes(b"int8-quant-bytes")
+
+    fake_quant_mod.quantize_dynamic = fake_quantize_dynamic
+    monkeypatch.setitem(sys.modules, "onnxruntime.quantization", fake_quant_mod)
+
+    manifest = export_waf_bundle(
+        output_dir=tmp_path,
+        id2label={0: "benign", 1: "sqli"},
+        model_type="onnx",
+        quantize_int8=True,
+    )
+    assert manifest.model_type == "onnx"
+    assert (tmp_path / "model.quant.onnx").is_file()
+    assert quant_calls == [(str(tmp_path / "model.onnx"), str(tmp_path / "model.quant.onnx"), "QInt8")]

@@ -8,11 +8,18 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import random
+import re
 
 import httpx
 
-from ai_waf.inspectors.ai_classifier import DEFAULT_BENIGN_LABELS
+from ai_waf.core.normalizer import normalize_text
+from ai_waf.inspectors.ai_classifier import DEFAULT_BENIGN_LABELS, InputFormat
 from ai_waf.runtime.updater import atomic_download_rule
+
+_STRUCTURED_INPUT_RE = re.compile(
+    r"^\[METHOD\]\s+(\S+)\s+\[URI\]\s+(.*?)\s+\[BODY\]\s*(.*)$",
+    re.DOTALL,
+)
 
 PUBLIC_DATASET_URLS: dict[str, str] = {
     "fwaf_good": "https://raw.githubusercontent.com/faizann24/Fwaf-Machine-Learning-driven-Web-Application-Firewall/master/goodqueries.txt",
@@ -292,6 +299,29 @@ def _cap_samples_per_class(
     return balanced
 
 
+def canonicalize_sample_text(text: str, input_format: InputFormat = "unified") -> str:
+    """Canonicalize a raw payload or structured request into the classifier's input format."""
+    if input_format not in {"unified", "url_only"}:
+        raise ValueError(f"Unsupported input_format: {input_format!r}")
+
+    match = _STRUCTURED_INPUT_RE.match(text)
+    if input_format == "url_only":
+        if match is not None:
+            return normalize_text(match.group(2))
+        return normalize_text(text)
+
+    if match is not None:
+        method = match.group(1).upper()
+        uri = normalize_text(match.group(2))
+        body = normalize_text(match.group(3))
+        return f"[METHOD] {method} [URI] {uri} [BODY] {body}"
+
+    if text.startswith("[METHOD] "):
+        return normalize_text(text)
+
+    return f"[METHOD] GET [URI] {normalize_text(text)} [BODY] "
+
+
 def export_soup_alpaca_jsonl(
     samples: Sequence[WAFSample],
     output_path: Path,
@@ -299,10 +329,19 @@ def export_soup_alpaca_jsonl(
     seed: int = 42,
     instruction: str = DEFAULT_SOUP_INSTRUCTION,
     shuffle: bool = True,
+    input_format: InputFormat = "unified",
 ) -> Path:
     """Export WAFSample records to Alpaca-formatted JSONL compatible with soup-cli and SoupServerBackend."""
+    canonicalized = [
+        WAFSample(
+            text=canonicalize_sample_text(sample.text, input_format=input_format),
+            label=sample.label,
+            source=sample.source,
+        )
+        for sample in samples
+    ]
     selected = _cap_samples_per_class(
-        samples, max_per_class=max_per_class, seed=seed, shuffle=shuffle
+        canonicalized, max_per_class=max_per_class, seed=seed, shuffle=shuffle
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     lines = [
