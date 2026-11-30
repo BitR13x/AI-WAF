@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
@@ -348,3 +349,89 @@ def test_safetensors_backend_lazy_imports_and_exports(tmp_path: Path, monkeypatc
     assert seen_from_pretrained_kwargs[0].get("use_safetensors") is True
     dec = insp.inspect_request(build_request_context("POST", "/login", {}, b"user=admin' OR 1=1--"))
     assert dec.allowed is False and dec.rule_id == "AI-SQLI" and dec.confidence > 0.8
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"choices": []},
+        ["not-a-dict"],
+        {"choices": [{"message": {}}]},
+        {"choices": [{"message": {"content": '{"label": "sqli", "confidence": null}'}}]},
+    ],
+)
+def test_soup_server_malformed_200_payloads_fail_open(payload):
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    backend = SoupServerBackend(
+        "http://soup.local/v1/chat/completions",
+        {"benign": 0, "sqli": 1},
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ValueError):
+        backend.predict_proba("GET /search?q=1", 512)
+
+    insp = AIClassifierInspector(
+        ModelManifest(
+            model_type="soup_server",
+            id2label={0: "benign", 1: "sqli"},
+            endpoint_url="http://soup.local/v1/chat/completions",
+        ),
+        backend,
+    )
+    decision = insp.inspect_request(build_request_context("GET", "/search?q=1", {}))
+    assert decision.allowed is True
+    assert decision.stage == "ai_classifier"
+    assert decision.reason.startswith("backend_error:")
+
+
+def test_concurrent_lru_cache_and_onnx_tokenizer_thread_safety(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    manifest = ModelManifest(model_type="onnx", id2label={0: "benign", 1: "sqli"})
+    insp = AIClassifierInspector(manifest, StubBackend([0.05, 0.95]), cache_size=4)
+
+    def run_cached(idx: int) -> bool:
+        ctx = build_request_context("GET", f"/items?id={idx % 10}", {})
+        return insp.inspect_request(ctx).allowed
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(run_cached, range(200)))
+    assert all(result is False for result in results)
+
+    tok = Tokenizer(WordLevel(vocab={"[UNK]": 0, "a": 1, "b": 2, "c": 3, "d": 4, "e": 5}, unk_token="[UNK]"))
+    tok.pre_tokenizer = Whitespace()
+    tok_path = tmp_path / "tokenizer.json"
+    tok.save(str(tok_path))
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"fake-onnx")
+
+    class FakeInput:
+        def __init__(self, name: str):
+            self.name = name
+
+    class FakeSession:
+        def __init__(self, path: str, providers=None):
+            pass
+
+        def get_inputs(self):
+            return [FakeInput("input_ids"), FakeInput("attention_mask")]
+
+        def run(self, output_names, feed):
+            seq_len = int(feed["input_ids"].shape[1])
+            return [np.array([[0.0, float(np.log(seq_len))]], dtype=np.float32)]
+
+    import onnxruntime as ort
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+    onnx_backend = ONNXClassifierBackend(model_path=model_path, tokenizer_path=tok_path)
+
+    def run_onnx(idx: int) -> tuple[int, list[float]]:
+        max_len = 2 if idx % 2 == 0 else 5
+        probs = onnx_backend.predict_proba("a b c d e", max_len)
+        return max_len, probs
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outputs = list(pool.map(run_onnx, range(120)))
+    assert len(outputs) == 120
+    assert all(abs(sum(probs) - 1.0) < 1e-6 for _, probs in outputs)
+    assert all(pytest.approx(max_len, rel=1e-5) == probs[1] / probs[0] for max_len, probs in outputs)
