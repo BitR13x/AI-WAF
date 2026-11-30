@@ -71,9 +71,9 @@ class ModelManifest:
         self.benign_labels = frozenset(str(label) for label in self.benign_labels)
 
     def save(self, model_dir: Path) -> Path:
-        """Persist the manifest to manifest.json inside model_dir."""
+        """Persist the manifest to waf_manifest.json inside model_dir."""
         model_dir.mkdir(parents=True, exist_ok=True)
-        manifest_path = model_dir / "manifest.json"
+        manifest_path = model_dir / "waf_manifest.json"
         payload = {
             "model_type": self.model_type,
             "id2label": {str(k): v for k, v in sorted(self.id2label.items())},
@@ -89,8 +89,10 @@ class ModelManifest:
 
     @classmethod
     def from_directory(cls, model_dir: Path) -> ModelManifest:
-        """Load a ModelManifest from manifest.json inside model_dir."""
-        manifest_path = model_dir / "manifest.json"
+        """Load a ModelManifest from waf_manifest.json (falling back to manifest.json)."""
+        manifest_path = model_dir / "waf_manifest.json"
+        if not manifest_path.is_file():
+            manifest_path = model_dir / "manifest.json"
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         id2label = {int(k): str(v) for k, v in data["id2label"].items()}
         benign_raw = data.get("benign_labels")

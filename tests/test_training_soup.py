@@ -9,6 +9,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ai_waf.cli import app
+from ai_waf.inspectors.ai_classifier import ModelManifest
 from ai_waf.training.datasets import (
     HERETIC_GENERATION_PROMPTS,
     PUBLIC_DATASET_URLS,
@@ -124,8 +125,18 @@ def test_attack_dir_loader_export_bundle_device_and_cli(tmp_path: Path):
         threshold=0.92,
         endpoint_url="http://127.0.0.1:8000/v1/chat/completions",
     )
-    assert (bundle_dir / "manifest.json").is_file()
+    assert (bundle_dir / "waf_manifest.json").is_file()
+    assert not (bundle_dir / "manifest.json").exists()
     assert manifest.threshold == pytest.approx(0.92)
+    assert ModelManifest.from_directory(bundle_dir).threshold == pytest.approx(0.92)
+
+    legacy_dir = tmp_path / "legacy_bundle"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "manifest.json").write_text(
+        (bundle_dir / "waf_manifest.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert ModelManifest.from_directory(legacy_dir).threshold == pytest.approx(0.92)
 
     fwaf_dir = tmp_path / "fwaf-dataset"
     fwaf_dir.mkdir(parents=True)
