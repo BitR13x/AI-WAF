@@ -12,6 +12,13 @@ from ai_waf.core.normalizer import build_request_context
 from ai_waf.runtime.config import load_config
 from ai_waf.runtime.proxy_app import build_pipeline, create_app
 from ai_waf.runtime.updater import sync_rules as run_sync_rules
+from ai_waf.training.datasets import (
+    export_soup_alpaca_jsonl,
+    fetch_missing_datasets,
+    load_attack_dir,
+    load_legacy_fwaf_dir,
+)
+from ai_waf.training.soup import validate_soup_config
 
 app = typer.Typer(
     name="ai-waf",
@@ -144,6 +151,76 @@ def sync_rules(
         typer.echo(f"{status}: {dest}")
     if failed:
         raise typer.Exit(code=1)
+
+
+@app.command("fetch-datasets")
+def fetch_datasets(
+    data_dir: Path = typer.Option(Path("data"), "--data-dir", help="Dataset root directory."),
+    ssrf_seed: Path = typer.Option(
+        Path("rules/request/url/ssrf.data"),
+        "--ssrf-seed",
+        help="Local SSRF seed list path.",
+    ),
+    timeout: float = typer.Option(30.0, "--timeout", help="HTTP request timeout in seconds."),
+) -> None:
+    """Download public FWAF and PayloadsAllTheThings datasets and extract SSRF seeds."""
+    fetched = fetch_missing_datasets(data_dir=data_dir, ssrf_seed_path=ssrf_seed, timeout=timeout)
+    if not fetched:
+        typer.echo("No datasets fetched.")
+        raise typer.Exit(code=1)
+    for key, dest in sorted(fetched.items()):
+        line_count = sum(1 for ln in dest.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip())
+        typer.echo(f"{key}: {dest} ({line_count} lines)")
+
+
+@app.command("prepare-soup-data")
+def prepare_soup_data(
+    data_dir: Path = typer.Option(Path("data"), "--data-dir", help="Dataset root directory."),
+    output: Path = typer.Option(
+        Path("data/soup_train.jsonl"),
+        "--output",
+        "-o",
+        help="Destination Alpaca JSONL file for soup-cli.",
+    ),
+    max_per_class: int | None = typer.Option(
+        2500,
+        "--max-per-class",
+        help="Maximum deduplicated samples per label class.",
+    ),
+    seed: int = typer.Option(42, "--seed", help="Random seed for class balancing."),
+    fetch_missing: bool = typer.Option(
+        True,
+        "--fetch-missing/--no-fetch-missing",
+        help="Fetch missing datasets before preparing JSONL.",
+    ),
+    soup_config: Path = typer.Option(
+        Path("config/soup.yaml"),
+        "--soup-config",
+        help="Optional soup.yaml path to validate when present.",
+    ),
+) -> None:
+    """Combine FWAF and attack datasets into balanced Alpaca JSONL for soup-cli."""
+    if fetch_missing:
+        fetch_missing_datasets(data_dir=data_dir)
+
+    samples = load_legacy_fwaf_dir(data_dir / "fwaf-dataset") + load_attack_dir(
+        data_dir / "attack-datasets"
+    )
+    if not samples:
+        typer.echo(f"No samples found under {data_dir}")
+        raise typer.Exit(code=1)
+
+    written_path = export_soup_alpaca_jsonl(
+        samples,
+        output_path=output,
+        max_per_class=max_per_class,
+        seed=seed,
+    )
+    if soup_config.is_file():
+        validate_soup_config(soup_config)
+
+    exported_count = sum(1 for ln in written_path.read_text(encoding="utf-8").splitlines() if ln.strip())
+    typer.echo(f"Wrote {exported_count} Alpaca records to {written_path}")
 
 
 if __name__ == "__main__":
