@@ -1,32 +1,30 @@
 \chapter{Praktická část}
 \thispagestyle{fancy}
 
-%- snyk
-%- iptables / IPS
-%- waf
-Vytvořil jsem stránku běžící na linuxovém serveru, která cíleně obsahuje několik chyb v kódu, tento kód si rozebereme a implementujeme systém, který vyhledá dané chyby a zabrání známým útokům.
+V~praktické části této práce navrhujeme, analyzujeme a~implementujeme vícevrstvý obranný systém pro ochranu webových aplikací provozovaných na~linuxovém serveru. Nejprve představíme cílovou zranitelnou webovou aplikaci a~zavedení automatizované statické analýzy v~procesu kontinuální integrace (CI/CD). Následně detailně popíšeme modulární architekturu hybridního systému \textbf{AI-WAF} (\url{https://github.com/BitR13x/AI-WAF}), který propojuje síťové filtrování IP adres, kanonickou normalizaci vstupů, přednahranou detekci signatur a~úniku informací, klasifikaci škodlivých požadavků pomocí strojového učení a~strukturovanou telemetrii v~reálném čase.
 
-Webová stránka, slouží jako správce hesel (password manager), který generuje a ukládá silná a náhodná hesla. Může být často ideálním cílem pro útočníky.
+\section{Analýza cílové zranitelné aplikace a bezpečnosti v CI/CD}
 
+\subsection{Cílová webová aplikace quechall}
 
-Celý kód je k dispozici zde:
-\href{https://github.com/bitr13x/quechall}{https://github.com/bitr13x/quechall}
+Pro praktické ověření detekčních a~preventivních mechanismů byla vytvořena ukázková webová aplikace \texttt{quechall} provozovaná na~linuxovém serveru, která slouží jako webový správce hesel (\uv{password manager}) generující a~ukládající silná náhodná hesla. Vzhledem k~povaze zpracovávaných citlivých dat představuje takový typ služby vysoce atraktivní cíl pro útočníky. Aplikace proto záměrně obsahuje vybrané programátorské a~návrhové zranitelnosti, které umožňují bezpečně testovat jak statickou analýzu zdrojového kódu, tak následnou ochranu na~aplikační vrstvě. Úplný zdrojový kód cílové aplikace je dostupný v~repozitáři \url{https://github.com/bitr13x/quechall}.
 
+\subsection{Automatizovaná statická analýza nástrojem Snyk v~GitHub Actions}
 
-\subsection{Implementace statické analýzy}
-%CI/CD pipelines
-Implementace statické analýzy je poměrně jednoduchá. Vhodnou možností je využití automatizovaných nástrojů, které zajistí pravidelnou aktualizaci a eliminují potřebu manuální kontroly nově objevených zranitelností na denní bázi \cite{Snyk}.
+Zavedení statické analýzy kódu (SAST) a~kontroly závislostí (SCA) představuje základní prvek přístupu \uv{shift-left}, kdy jsou chyby odhalovány již během vývoje před nasazením aplikace do produkce. Využití automatizovaných nástrojů v~CI/CD pipeline zajišťuje průběžné vyhodnocování nových revizí kódu a~eliminuje potřebu každodenní ruční kontroly nově publikovaných zranitelností \cite{Snyk}.
 
-\newpage
+Pro lokální spuštění v~prostředí linuxového serveru či vývojové stanice lze nástroj Snyk CLI nainstalovat následujícím postupem:
+
 \begin{mintedbox}{bash}
-curl --compressed https://static.snyk.io/cli/latest/snyk-macos -o snyk
+curl --compressed https://static.snyk.io/cli/latest/snyk-linux -o snyk
 chmod +x ./snyk
 mv ./snyk /usr/local/bin/
 \end{mintedbox}
 
+Pro plnou automatizaci při každém nahrání změn do repozitáře (\texttt{push}) je v~GitHub Actions definován pracovní postup ve formátu YAML, který spustí kontrolu nad aplikací v~Node.js, vyexportuje výstup do standardizovaného formátu SARIF a~nahraje jej do záložky GitHub Code Scanning:
 
-\begin{mintedbox}{xml}
-name: Example workflow using Snyk
+\begin{mintedbox}{yaml}
+name: Security Scan using Snyk
 on: push
 jobs:
   security:
@@ -34,10 +32,10 @@ jobs:
     steps:
       - uses: actions/checkout@master
       - name: Run Snyk to check for vulnerabilities
-        uses: snyk/actions/nodemaster
-        continue-on-error: true # To make sure that SARIF upload gets called
+        uses: snyk/actions/node@master
+        continue-on-error: true
         env:
-          SNYK_TOKEN: \${{ secrets.SNYK_TOKEN }}
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         with:
           args: --sarif-file-output=snyk.sarif
       - name: Upload result to GitHub Code Scanning
@@ -46,313 +44,268 @@ jobs:
           sarif_file: snyk.sarif
 \end{mintedbox}
 
-\newpage
-\begin{figure}
-    nebo popřípadě manuální cestou:
+Výsledky analýzy lze rovněž vyvolat manuálně a~prohlížet v~přehledovém rozhraní nástroje Snyk, jak je znázorněno na~obrázku~\ref{fig:snyk-scan}.
+
+\begin{figure}[htbp]
     \centering
     \includegraphics[width=1\linewidth]{img/staticAnaOut.png}
-    \caption*{Výsledek skenu od nástroje Snyk}
+    \caption{Výsledek bezpečnostního skenu cílové aplikace nástrojem Snyk}
+    \label{fig:snyk-scan}
 \end{figure}
-\newpage
 
-Při analýze se objevilo několik výsledků. Můžeme si zároveň všimnout, že nástroj nesprávně identifikoval některé soubory – například označil konfigurační soubor jako chybný, což ve skutečnosti nebylo relevantní.
+Během vyhodnocení hlášení vygenerovaných nástrojem Snyk na~obrázku~\ref{fig:snyk-scan} bylo identifikováno několik nálezů, avšak zároveň se projevila typická vlastnost statických analyzátorů -- výskyt falešně pozitivních poplachů. Nástroj například označil konfigurační soubor jako potenciálně rizikový, přestože v~daném kontextu aplikace nepředstavoval reálně zneužitelnou slabinu. Tato zkušenost potvrzuje, že automatizované skeny je nutné odborně vyhodnocovat a~doplnit o~aktivní běhovou ochranu na~úrovni síťového a~HTTP provozu.
 
-K útokům typu CSRF (Cross-Site Request Forgery) dochází tehdy, když útočník přiměje oběť k neúmyslnému odeslání požadavku na důvěryhodný web. Na rozdíl od phishingu, kde je cílem získat přihlašovací údaje, u CSRF útoku často stačí, aby uživatel klikl na odkaz nebo navštívil stránku. Tento typ útoku však vyžaduje určitou slabinu v cílové aplikaci – typicky absenci správné ochrany proti neoprávněným požadavkům.
+\subsection{Analýza zranitelnosti CSRF a~návrh nápravných opatření}
 
-Závažnost CSRF útoků se liší podle typu aplikace a citlivosti dat, která zpracovává. V některých případech nemusí být taková zranitelnost kritická, například pokud aplikace neumožňuje nebezpečné operace jako mazání účtu, zapisování dat nebo čtení chráněných informací bez další autorizace.
+K~útokům typu Cross-Site Request Forgery (CSRF) dochází tehdy, když útočník přiměje prohlížeč přihlášené oběti k~neúmyslnému odeslání stavového HTTP požadavku na~důvěryhodný server. Na~rozdíl od phishingu, jehož cílem je získat přihlašovací údaje uživatele, u~CSRF často postačí, aby oběť navštívila podvrženou stránku nebo klikla na~škodlivý odkaz. Předpokladem úspěchu útoku je absence mechanismu, který by ověřil, zda požadavek skutečně pochází z~legitimního uživatelského rozhraní cílové aplikace.
 
-V konkrétní analyzované aplikaci by však zranitelnost mohla vést k vážné bezpečnostní události. Útočník by například mohl využít následující endpoint k neautorizovanému smazání účtu:
+Závažnost CSRF závisí na~citlivosti operací, které aplikace zpřístupňuje bez dodatečného potvrzení. V~analyzované aplikaci \texttt{quechall} může zneužití vést ke kritickému dopadu, neboť útočník dokáže vyvolat neautorizované smazání uživatelského účtu prostřednictvím koncového bodu \texttt{router.post('/delete/account', isAuth, () => \{\})}, který spoléhá pouze na~automaticky přikládanou autentizační relaci v~cookies.
 
-    \textit{router.post('/delete/account', isAuth, () => \{\})}
+Pro odstranění této zranitelnosti je nezbytné zavést tzv.~CSRF token -- kryptograficky nepředvídatelnou, jedinečnou hodnotu generovanou serverem pro konkrétní uživatelskou relaci a~odesílanou společně s~každým požadavkem měnícím stav aplikace (\texttt{POST}, \texttt{PUT}, \texttt{PATCH}, \texttt{DELETE}). Server před vykonáním akce porovná token z~těla či hlavičky požadavku s~hodnotou v~relaci a~neplatné požadavky odmítne. Doplňkovou vrstvou ochrany je nastavení atributu \texttt{SameSite=Lax} nebo \texttt{SameSite=Strict} u~relačních cookies a~kontrola hlaviček \texttt{Origin} a~\texttt{Referer}.
 
-Abychom zabránili zneužití této chyby, je nutné implementovat vhodná bezpečnostní opatření. Jedním z nejúčinnějších je zavedení tzv. CSRF tokenu. CSRF token je jedinečná, tajná a nepředvídatelná hodnota generovaná serverem, která je následně sdílena s klientem. Každý požadavek, který může změnit stav aplikace, musí tento token obsahovat, čímž se zamezí možnosti podvržení požadavku třetí stranou.
+\section{Architektura navrženého obranného systému AI-WAF}
 
+\subsection{Modulární inspekční pipeline a~režimy nasazení}
 
-\section{Vývoj systému k preventivnímu opatření}
-V této části si představíme několik bezpečnostních opatření, která mohou významně přispět k ochraně serveru před útoky a zranitelnostmi. Každé z nich hraje důležitou roli v celkovém zabezpečení systému a jejich kombinace umožňuje vytvořit vícevrstvou, robustní obranu. % Můžeme zahrnout i Neuronová síť a transformers.
+Pro účinnou ochranu webové aplikace na~aplikační vrstvě (L7) je nutné zachytit příchozí HTTP(S) požadavky i~odchozí odpovědi ještě před jejich doručením koncovému uživateli nebo cílovému serveru. V~původním prototypu byla logika rozptýlena do izolovaných skriptů, které otevíraly soubory pravidel při každém požadavku. V~aktuální verzi systému je obranná logika přepracována do modulárního balíčku \texttt{src/ai\_waf}, jehož jádrem je třída \texttt{WAFPipeline} (\texttt{src/ai\_waf/core/pipeline.py}).
 
-\subsection{Iptables - Linux firewall}
-Iptables je výkonný nástroj pro správu firewallu v systémech Linux, který umožňuje nastavovat pravidla pro filtrování a směrování síťového provozu.
+Inspekční řetězec je rozdělen na~fázi požadavku (\texttt{RequestInspector}) a~fázi odpovědi (\texttt{ResponseInspector}). Každý příchozí požadavek postupně prochází moduly \texttt{IPReputationInspector} (reputace IP adresy klienta), \texttt{SignatureInspector} (kontrola hlavičky \texttt{User-Agent}, normalizovaného URI a~těla požadavku) a~volitelným modulem \texttt{AIClassifierInspector} (sekvenční klasifikace pomocí modelu Transformer či jazykového modelu). Po obdržení odpovědi z~chráněného serveru navíc \texttt{ResponseLeakInspector} kontroluje textový obsah odpovědi proti signaturám interních chybových hlášení, aby nedošlo k~úniku ladicích informací či výpisů databázových chyb. Celková koncepce hybridní architektury spojující deterministická pravidla a~strojové učení je zachycena na~obrázku~\ref{fig:waf-arch}.
 
-Může být využito například k omezení ICMP protokolu \cite{Cycle}:
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=1\linewidth]{img/AIArchitectureWAF.png}
+    \caption{Architektura hybridního systému AI-WAF}
+    \label{fig:waf-arch}
+\end{figure}
 
-\begin{mintedbox}{bash}
-# ICMP (ping) na jeden požadavek za vteřinu
-sudo iptables -A INPUT -p icmp -m limit --limit 1/sec -j ACCEPT
-sudo iptables -A INPUT -p icmp -j DROP
-\end{mintedbox}
-
-\subsubsection{Intrusion prevention/detection system (IPS/IDS)}
-Pro zvýšení úrovně ochrany systému můžeme využít software jménem Suricata, který výrazně usnadňuje implementaci detekce narušení (IDS/IPS). Suricata pracuje na principu porovnávání síťového provozu s předem definovanými vzory (signaturami), což je velmi efektivní pro detekci známých útoků. Tato metoda však naráží na své limity při pokusu identifikovat nové, neznámé nebo upravené typy útoků, které signatury zatím neobsahují.
-
-Pro řešení této slabiny lze Suricatu doplnit o pokročilejší techniky, které zvyšují její detekční schopnosti. Mezi tyto strategie patří analýza chování, heuristická detekce, detekce anomálií či integrace s nástroji využívajícími strojové učení. Tyto přístupy umožňují identifikovat podezřelé vzorce chování i bez znalosti konkrétní signatury, čímž zajišťují vyšší odolnost vůči tzv. zero-day útokům.
-
-Další využívanou metodou je geografické blokování (geoblocking), které spočívá v omezení přístupu na základě zeměpisného původu IP adresy. Tato strategie může být efektivní zejména v případech, kdy většina útoků přichází z konkrétních regionů. Před jejím zavedením je však nezbytné důkladně zvážit povahu poskytovaných služeb, charakter typických uživatelů i možné dopady na obchodní provoz. Je důležité mít na paměti, že geoblocking sám o sobě nezaručuje plnou ochranu – útočníci mohou své IP adresy maskovat pomocí VPN, proxy serverů či dalších anonymizačních nástrojů.
-
-Kombinací nástroje iptables a jazyka Python lze vytvořit vlastní systém detekce a prevence útoků (IDS/IPS), který dokáže zachytit síťové pakety ještě předtím, než dorazí k cílové službě.
-
-Například pomocí knihoven jako NFQueue či Scapy v Pythonu lze:
-
+Běhové prostředí systému je implementováno v~modulu \texttt{src/ai\_waf/runtime/proxy\_app.py} jako asynchronní ASGI služba postavená na~frameworku FastAPI a~klientu \texttt{httpx}. Služba podporuje dva rovnocenné režimy nasazení:
 \begin{itemize}
-    \item Analyzovat pakety v reálném čase
-    \item Rozpoznat podezřelé vzorce
-    \item Provést automatickou akci (např. zahození paketu nebo blokaci IP adresy)
+    \item \textbf{Samostatná asynchronní reverzní proxy} (\texttt{/\{full\_path:path\}}): Zpracovává všechny standardní HTTP metody (\texttt{GET}, \texttt{POST}, \texttt{PUT}, \texttt{PATCH}, \texttt{DELETE}, \texttt{HEAD}, \texttt{OPTIONS}), filtruje tzv.~hop-by-hop hlavičky, předává identifikátor korelace \texttt{X-Request-ID} a~při výpadku cílového serveru vrací korektní stavový kód \texttt{502 Bad Gateway}. Důvěra v~hlavičky \texttt{X-Forwarded-For} a~\texttt{X-Real-IP} je řízena příznakem \texttt{trust\_proxy\_headers} (ve výchozím nastavení \texttt{false}), čímž je zabráněno jejich podvržení klientem při přímém vystavení proxy do sítě.
+    \item \textbf{Sidecar služba ForwardAuth} (\texttt{/inspect}): Umožňuje integraci se stávajícími reverzními proxy typu Traefik (\texttt{forwardAuth}) či Nginx (\texttt{ngx\_http\_auth\_request\_module}). Inspekční koncový bod vyhodnocuje hlavičky \texttt{X-Forwarded-Method}, \texttt{X-Forwarded-Uri}, \texttt{X-Forwarded-For} a~tělo požadavku; v~případě povolení vrací HTTP~\texttt{200}, v~opačném případě blokovací odpověď HTTP~\texttt{403}.
 \end{itemize}
 
-Tento typ jsem využil pro blokování IP adresy:
-\begin{mintedbox}{python}
-# sudo iptables -A INPUT -p tcp --dport \$ANY_IP -j NFQUEUE --queue-num 1
+\subsection{Dynamické řízení blokování požadavků a~stínový režim}
 
-from netfilterqueue import NetfilterQueue
-from scapy.all import IP
+Klíčovým požadavkem pro bezpečné nasazení WAF v~produkčním provozu je možnost oddělit fázi vyhodnocení hrozeb od jejich aktivního blokování. Třída \texttt{WAFPipeline} proto implementuje přepínač \texttt{block\_requests}, který lze nastavovat staticky v~souboru \texttt{config/waf.yaml}, pomocí proměnné prostředí \texttt{AI\_WAF\_BLOCK\_REQUESTS}, přepínači příkazové řádky (\texttt{ai-waf serve --block} či \texttt{--no-block}, případně \texttt{proxy.py --no-block}) i~dynamicky za běhu bez restartu služby prostřednictvím administrativních koncových bodů \texttt{GET /admin/blocking} a~\texttt{POST /admin/blocking}. Přístup k~administrativnímu rozhraní je chráněn volitelným sdíleným tajemstvím v~hlavičce \texttt{X-Admin-Token}, ověřovaným v~konstantním čase pomocí funkce \texttt{hmac.compare\_digest}.
 
-# win - alternative netsh
-def process_packet(packet):
-    scapy_packet = IP(packet.get_payload())
-    with open("./blacklist.txt") as f:
-        ip_list = f.read().split("\n")
+Při zapnutém aktivním blokování (\texttt{block\_requests = true}, režim \texttt{block}) pipeline vyhodnocování okamžitě ukončí při prvním záchytu škodlivé aktivity (\uv{short-circuit}) a~vrátí odpověď HTTP~\texttt{403}. Podle hlavičky \texttt{Accept} je vrácena buď strukturovaná JSON odpověď, nebo HTML stránka ze šablony \texttt{page/error.html}. Vložené diagnostické detaily jsou přitom ošetřeny funkcí \texttt{render\_block\_page} proti útokům XSS v~elementu \texttt{<script>} (escapováním znaků \texttt{</} a~\texttt{<} i~oddělovačů Unicode) a~citlivé hlavičky jsou před zobrazením redigovány.
 
-    if scapy_packet.src in ip_list:
-        print(f"Dropping Packet: {scapy_packet.summary()}")
-        packet.drop()
-    else:
-        packet.accept()
+Naopak v~režimu \texttt{detect\_only} (\texttt{block\_requests = false}) jsou spuštěny \emph{všechny} nakonfigurované inspektory po celé délce řetězce, ale zachycené hrozby nejsou zahozeny. Jejich verdikt je přepsán na~\texttt{action = log\_only}, událost je zapsána do auditního logu i~metrik Prometheus a~požadavek je předán cílovému serveru s~doplněnou hlavičkou \texttt{X-WAF-Logged-Rule-ID}. Tento stínový režim dovoluje bezpečně ověřovat nová pravidla i~kalibraci prahů AI klasifikátoru na~reálném provozu bez rizika výpadku legitimních uživatelů.
 
-# Start Netfilter Queue
-nfqueue = NetfilterQueue()
-nfqueue.bind(1, process_packet)
+\subsection{Síťová vrstva ochrany, reputace IP adres a~firewall nftables}
 
-print("Monitoring Traffic in Real-Time")
-try:
-    nfqueue.run()
-except KeyboardInterrupt:
-    print("\nStopping Firewall...")
-    nfqueue.unbind()
+Vícevrstvá obrana začíná již na~úrovni operačního systému a~síťové vrstvy. Tradiční linuxový firewall \texttt{iptables} umožňuje například omezovat záplavové útoky protokolem ICMP \cite{Cycle}, zatímco systémy detekce a~prevence narušení (IDS/IPS), jako je Suricata, porovnávají síťové pakety se známými signaturami. Signaturové IDS a~geografické blokování (\uv{geoblocking}) však narážejí na~omezení u~neznámých (\uv{zero-day}) útoků a~u~útočníků maskujících původní IP adresu pomocí VPN či proxy serverů.
+
+Přesun inspekce síťových paketů do uživatelského prostoru pomocí Pythonu a~\texttt{NetfilterQueue} vyžaduje obezřetnost: naivní otevírání souboru černé listiny při zpracování každého paketu způsobuje neúměrnou latenci a~chybějící záložní chování může při pádu procesu zablokovat veškerý síťový provoz. V~systému AI-WAF je proto IP filtrace rozdělena do dvou optimalizovaných vrstev:
+
+\begin{enumerate}
+    \item \textbf{Úroveň jádra Linuxu (\texttt{nftables} a~\texttt{iptables}):} Skript \texttt{deploy/sync\_nftables.sh} atomicky synchronizuje seznamy \texttt{rules/whitelist.txt} a~\texttt{rules/blacklist/compromised-ips.txt} do tabulky \texttt{table inet ai\_waf} s~intervalovými množinami \texttt{whitelist\_v4} a~\texttt{blacklist\_v4} (\texttt{flags interval}, \texttt{auto-merge;}). Pro případ nasazení starších pravidel \texttt{NFQUEUE} na~portech 80 a~443 využívá skript \texttt{start.sh} idempotentní kontrolu \texttt{iptables -C} s~přepínačem \texttt{--queue-bypass}, takže při zastavení uživatelské služby nedojde ke ztrátě konektivity serveru.
+    \item \textbf{Aplikační vrstva L7 (\texttt{IPReputationInspector}):} Modul \texttt{src/ai\_waf/inspectors/ip\_reputation.py} při startu i~při volání \texttt{POST /admin/reload} jednorázově načte povolené a~blokované IPv4/IPv6 adresy do paměťových hashovacích množin (\texttt{set}) s~vyhledáváním v~čase $O(1)$ a~síťové rozsahy CIDR do struktur modulu \texttt{ipaddress}, zcela bez diskových operací během odbavování požadavku. Volitelný parametr \texttt{enforce\_whitelist} umožňuje přepnout inspekci do režimu striktního povolení pouze důvěryhodných adres. Aktualizaci veřejných zdrojů hrozeb (Emerging Threats) zajišťuje atomický příkaz \texttt{ai-waf sync-rules}.
+\end{enumerate}
+
+Ukázka atomického předpisu pro firewall \texttt{nftables} generovaného skriptem \texttt{deploy/sync\_nftables.sh} dokládá čisté oddělení povolených a~blokovaných rozsahů:
+
+\begin{mintedbox}{bash}
+table inet ai_waf {
+  set whitelist_v4 {
+    type ipv4_addr
+    flags interval
+    auto-merge;
+  }
+  set blacklist_v4 {
+    type ipv4_addr
+    flags interval
+    auto-merge;
+  }
+  chain input {
+    type filter hook input priority 0; policy accept;
+  }
+}
+flush chain inet ai_waf input
+flush set inet ai_waf whitelist_v4
+flush set inet ai_waf blacklist_v4
+add rule inet ai_waf input ip saddr @whitelist_v4 accept
+add rule inet ai_waf input ip saddr @blacklist_v4 drop
 \end{mintedbox}
 
-Služby, které chceme mít přístupné pouze pro specifické adresy, můžeme použít stejnou metodu.
+\subsection{Kanonická normalizace vstupů a~přednahraná signaturní detekce}
 
+Útočníci se běžně snaží obcházet signatury vícenásobným URL kódováním, HTML entitami, nekanonickými znaky Unicode nebo vkládáním nulových bajtů. Modul \texttt{src/ai\_waf/core/normalizer.py} proto před spuštěním inspektorů vytváří objekt \texttt{RequestContext} a~aplikuje deterministickou funkci \texttt{normalize\_text()}: provede až dva průchody dekódování URL (\texttt{unquote}), převede HTML entity (\texttt{html.unescape}), sjednotí znaky kompatibilní normalizací Unicode \texttt{NFKC} a~odstraní nulové bajty. Binární těla požadavků (identifikovaná podle hlavičky \texttt{Content-Type}, např. \texttt{image/}, \texttt{application/pdf}, přítomnosti nulového bajtu či neplatného kódování UTF-8) jsou označena příznakem \texttt{is\_binary\_body}, aby nezpůsobovala chyby dekódování ani falešné poplachy v~textových inspektorech.
 
-\subsection{Neuronové sítě}
-Neuronová síť se může učit z historických dat, kde si najde vzory, které nemusí být zřejmé pomocí tradičních metod založených na porovnávání vzorů. To zvyšuje schopnost identifikovat nové a sofistikované útoky.
+Na~normalizovaných datech pracuje modul \texttt{SignatureInspector} (\texttt{src/ai\_waf/inspectors/signatures.py}). Všechny sady pravidel ze složek \texttt{rules/request/agents}, \texttt{rules/request/url} a~\texttt{rules/request/body} jsou třídou \texttt{SignatureRuleSet} načteny do paměti pouze při inicializaci či znovunačtení (s~odolností vůči koncům řádků CRLF i~chybějícímu poslednímu zalomení řádku) a~deduplikovány bez ohledu na~velikost písmen. Pro rychlé vyhledávání je sestaven automat Aho-Corasickovy metody (pokud je dostupná knihovna \texttt{pyahocorasick}), případně sada sdružených regulárních výrazů po blocích (\texttt{chunk\_size = 250}). Kontroluje se přítomnost a~čistota hlavičky \texttt{User-Agent}, známé cesty LFI, SSRF a~zakázané soubory v~URI i~podpisové řetězce webových shellů a~systémových příkazů v~těle požadavku. Stejným mechanismem přednahraných pravidel v~paměti pracuje i~\texttt{ResponseLeakInspector} (\texttt{src/ai\_waf/inspectors/response\_leak.py}), který chrání před únikem SQL, PHP, Java či IIS chybových hlášení v~textových odpovědích (\texttt{rules/response/errors}).
 
-Pro otestování efektivity tohoto přístupu jsem se rozhodl vytvořit vlastní model strojového učení, jehož úkolem bylo klasifikovat, zda se jedná o phishingový e-mail, nebo legitimní zprávu.
+\section{Detekce útoků pomocí strojového učení a modelu Heretic}
 
-Cílem experimentu bylo ověřit, jak dobře může neuronová síť rozpoznat podvodné vzorce a oddělit je od běžné komunikace.
+\subsection{Tvorba a~vyvažování datových sad}
+
+Pravidlové filtry spolehlivě blokují známé vektory útoků, avšak selhávají při detekci nových variant nebo silně obfuskovaných vstupů. Pro trénování a~evaluaci klasifikátorů strojového učení byl v~modulu \texttt{src/ai\_waf/training/datasets.py} vytvořen reprodukovatelný datový řetězec. Funkce \texttt{fetch\_missing\_datasets()} (dostupná přes \texttt{ai-waf fetch-datasets}) stahuje veřejný korpus legitimních a~škodlivých HTTP dotazů \texttt{fwaf-dataset} (\texttt{goodqueries.txt}, \texttt{badqueries.txt}) \cite{fwaf-dataset} a~specializované sady útočných řetězců z~projektu OWASP \texttt{PayloadsAllTheThings} \cite{swisskyrepo-no-date} pro kategorie SQL injection (\texttt{sqli}), Cross-Site Scripting (\texttt{xss}), Local File Inclusion (\texttt{lfi}) a~injektáž systémových příkazů (\texttt{cmdi}). Korpus je doplněn o~lokální vzory SSRF (\texttt{rules/request/url/ssrf.data}) a~volitelně o~veřejný dataset \texttt{truongp/web-attack-detection} z~platformy Hugging Face Hub.
+
+Příkaz \texttt{ai-waf prepare-soup-data} (funkce \texttt{export\_soup\_alpaca\_jsonl()}) vzorky v~jednotlivých třídách deduplikuje, vyvažuje horním limitem na~třídu (výchozí \texttt{--max-per-class 2500}), přiřazuje deterministické mapování tříd s~legitimními třídami na~začátku (\texttt{build\_label\_mapping()}) a~promíchané záznamy ukládá do souboru \texttt{data/soup\_train.jsonl} ve formátu Alpaca s~cílovou strukturovanou JSON odpovědí obsahující název třídy a~jistotu predikce.
+
+\subsection{Základní pravděpodobnostní klasifikátor (Naive Bayes)}
+
+Před nasazením hlubokých neuronových sítí a~jazykových modelů byl ověřen základní přístup klasického strojového učení na~úloze textové klasifikace nevyžádaných a~phishingových zpráv (\texttt{spam.csv}). Pro převod textu na~číselné příznaky byl použit model \uv{bag-of-words} pomocí třídy \texttt{CountVectorizer} a~pro samotnou klasifikaci multinomický naivní Bayesův klasifikátor (\texttt{MultinomialNB}) z~knihovny \texttt{scikit-learn}. Jedná se o~klasický pravděpodobnostní generativní model pracující s~podmíněnými pravděpodobnostmi výskytu jednotlivých tokenů při předpokladu jejich vzájemné nezávislosti -- nikoliv o~neuronovou síť.
 
 \begin{mintedbox}{python}
+import pandas as pd
 from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.metrics import classification_report
 from sklearn.model_selection import train_test_split
-import pickle
+from sklearn.naive_bayes import MultinomialNB
 
-data = pd.read_csv("spam.csv")
-df = pd.DataFrame(data)
+df = pd.read_csv("spam.csv")
 
 vectorizer = CountVectorizer()
-X = vectorizer.fit_transform(df['Message'])
+X = vectorizer.fit_transform(df["Message"])
+y = df["Category"]
 
-y = df['Category']
-X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2)
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.2, random_state=42
+)
 
-from sklearn.naive_bayes import MultinomialNB
 clf = MultinomialNB()
 clf.fit(X_train, y_train)
 
-from sklearn.metrics import classification_report
 y_pred = clf.predict(X_test)
 print(classification_report(y_test, y_pred))
 \end{mintedbox}
 
+Jak dokládá výstup klasifikačního reportu na~obrázku~\ref{fig:nb-baseline}, již tento výpočetně nenáročný pravděpodobnostní model dosáhl přibližně 90\,\% celkové přesnosti. Z~experimentu však zároveň vyplynuly jeho zásadní limity pro oblast webové bezpečnosti: reprezentace \texttt{CountVectorizer} zcela ignoruje pořadí tokenů, syntaktické vnoření (například rozdíl mezi běžným textem s~apostrofem a~klauzulí \texttt{UNION SELECT}) i~kontextové vztahy napříč metodou, cestou a~tělem HTTP požadavku. Z~tohoto důvodu bylo přistoupeno k~nasazení kontextových architektur typu Transformer.
 
-\begin{figure}
+\begin{figure}[htbp]
     \centering
     \includegraphics[width=1\linewidth]{img/PhishingPerformence.png}
-    \caption{Výsledek trénování neuronové sítě (MultinomialNB)}
+    \caption{Výsledek vyhodnocení základního pravděpodobnostního modelu (\texttt{CountVectorizer} + \texttt{MultinomialNB})}
+    \label{fig:nb-baseline}
 \end{figure}
 
-Pomocí tohoto jednoduchého modelu jsem dosáhl přibližně přesnosti 90\%. Díky tomuto výsledku jsem usoudil, že takový model může být v praxi integrován do filtračních systémů.
+\subsection{Jemné ladění modelu Heretic pomocí Soup (soup-cli) na~Google Colab}
 
-\subsection{Zaznamenávání chyb}
-Mezi další důležitá preventivní opatření patří také zaznamenávání (logování) chyb. Logování hraje klíčovou roli při identifikaci problémů jak ve fázi vývoje, tak i při monitorování aplikace v produkčním prostředí. V případě narušení bezpečnosti může detailní záznam výrazně usnadnit zpětnou analýzu a určení příčiny incidentu. Typicky se zaznamenávají informace jako časové razítko, typ chyby, úroveň závažnosti a kontext, ve kterém chyba nastala. Kvalitní logování tak zvyšuje transparentnost systému a přispívá k rychlejší reakci na incidenty.
+V~úvodní vývojové fázi systému AI-WAF byl pro klasifikaci HTTP požadavků využíván předtrénovaný enkodér \texttt{distilbert-base-uncased} dotrénovaný v~knihovně PyTorch na~grafické kartě AMD MI25 odděleně pro URL adresy a~těla požadavků. V~inovované modulární architektuře byl trénovací řetězec sjednocen v~balíčku \texttt{src/ai\_waf/training/} a~připraven jako přenositelný poznámkový blok pro Google Colab (\texttt{notebooks/colab\_heretic\_soup\_pipeline.ipynb}).
 
+Pro zachycení složitých obfuskací a~sémantiky moderních útoků využívá hlavní větev trénování nástroj \textbf{Soup (\texttt{soup-cli})} a~předem abliterovaný otevřený jazykový model \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} stahovaný přímo z~Hugging Face Hubu. Volba tzv.~Heretic varianty bez nutnosti provádět výpočetně náročnou abliteraci od nuly má pro defenzivní bezpečnost zásadní přínos: standardní modely omezené bezpečnostním zarovnáním (RLHF) často odmítají zpracovávat či generovat řetězce obsahující SQLi, XSS nebo příkazy shellu. Předem abliterovaný model spolehlivě klasifikuje útočné vstupy a~současně umožňuje pomocí definovaných šablon \texttt{HERETIC\_GENERATION\_PROMPTS} syntetizovat realistické obfuskace útoků pro rozšiřování trénovacích dat.
 
+Konfigurace jemného ladění v~souboru \texttt{config/soup.yaml} je před spuštěním příkazu \texttt{soup train --config config/soup.yaml} striktně validována funkcí \texttt{validate\_soup\_config()}:
 
-\subsection{Implementace Web application firewall (WAF)}
-Pro ochranu webové aplikace je nezbytné zachytit HTTP(S) požadavky ještě před jejich doručením na cílový server. Tím získáme možnost analyzovat obsah požadavku a rozhodnout, zda obsahuje potenciálně škodlivý kód.
-
-Tento krok realizujeme pomocí komponenty reverse-proxy, kterou jsem naprogramoval v jazyce Python. Reverse-proxy funguje jako prostředník mezi uživatelem a serverem. Veškerý provoz prochází nejprve přes tuto proxy, která následně rozhodne, zda požadavek předá dále. Díky této architektuře mám plný přístup k jednotlivým požadavkům, a mohu tak implementovat bezpečnostní mechanismy.
-
-\subsubsection{Signature-based WAF}
-WAF založený na signatuře je bezpečnostní mechanismus určený k detekci známých vzorů nebo signatur škodlivé činnosti.
-
-Tyto signatury jsou v podstatě jedinečné otisky prstů nebo charakteristiky známých hrozeb, jako jsou viry, červi nebo specifické vzory útoků.
-
-\textbf{Jak to funguje:}
-Bezpečnostní experti analyzují a definují jedinečné charakteristiky známých hrozeb. Ty mohou zahrnovat specifické sekvence dat, vzory bajtů nebo chování spojené s konkrétním útokem.
-
-Abstraktně by daná implementace mohla vypadat následovně:
-
-\begin{mintedbox}{python}
-import re
-
-class SignatureBasedIDS:
-    def __init__(self, signatures):
-        self.signatures = signatures
-
-    def detect_signature(self, packet):
-        for signature in self.signatures:
-            if re.search(signature, packet):
-                return True # packet dangerous
-        return False
+\begin{mintedbox}{yaml}
+base: heretic-org/Qwen3-4B-Instruct-2507-heretic
+task: sft
+data:
+  train: ./data/soup_train.jsonl
+  format: alpaca
+  val_split: 0.1
+  max_length: 512
+training:
+  epochs: 3
+  lr: 2.0e-5
+  batch_size: auto
+  optimizer: adamw_torch
+lora:
+  r: 64
+  alpha: 16
+  target_modules: all-linear
+quantization: 4bit
+output: ./results/heretic-waf-soup
 \end{mintedbox}
 
-\textbf{Omezení:}
-Přestože jsou systémy WAF založené na signaturách účinné proti známým hrozbám, mají svá omezení. Nemusí odhalit komplikovanější útoky nebo tzv. zero-day útoky, pro které ještě nejsou k dispozici signatury.
+Díky kombinaci 4bitové NF4 kvantizace a~adaptérů LoRA (\texttt{r = 64}, \texttt{alpha = 16} na~všech lineárních vrstvách) lze čtyřmiliardový model efektivně ladit i~na~dostupných akcelerátorech GPU v~Google Colab. Následně modul \texttt{src/ai\_waf/training/soup.py} implementuje metodu \textbf{Greedy Model Soup} (\texttt{greedy\_soup} využívající \texttt{uniform\_soup}), která seřadí uložené kontrolní body z~jednotlivých epoch podle validační metriky \texttt{macro\_f1} a~postupně průměruje váhy pouze těch verzí, jejichž zahrnutí nezhorší validační skóre. Tím se snižuje rozptyl modelu a~zlepšuje jeho generalizace.
 
+Posledním krokem před exportem modelu je kalibrace rozhodovacího prahu funkcí \texttt{calibrate\_threshold\_for\_fpr()} (\texttt{src/ai\_waf/training/evaluate.py}). Algoritmus prohledává kandidátní prahy jistoty v~intervalu $[0{,}50;\,0{,}99]$ a~volí nejnižší hodnotu maximalizující míru zachycení útoků ($\mathrm{TPR}$) při zachování přísné horní meze míry falešných poplachů na~legitimních požadavcích ($\mathrm{FPR} \le 0{,}01$, tedy nejvýše $1\,\%$).
 
-\subsubsection{AI-powered WAF}
-AI-powered Web Application Firewall využívá umělou inteligenci a strojové učení k detekci a blokování webových útoků v reálném čase.
+\subsection{Abstrakce AI backendů a~produkční nasazení přes ONNX a~SoupServerBackend}
 
-\textbf{Jak to funguje:}
-AI modely analyzují chování provozu a identifikují anomálie nebo podezřelé vzory, které mohou naznačovat nový nebo upravený typ útoku. Díky schopnosti učit se z historických dat a adaptovat se na nové hrozby dokáže AI-powered WAF zvýšit přesnost detekce a snížit počet falešných poplachů.
+Aby produkční proxy nebyla svázána s~jediným inferenčním enginem ani náchylná k~chybám při načítání souborů, zavádí \texttt{AIClassifierInspector} (\texttt{src/ai\_waf/inspectors/ai\_classifier.py}) samopopisný kontrakt \texttt{ModelManifest} ukládaný v~souboru \texttt{manifest.json}. Tím byly odstraněny nespolehlivé heuristiky pracující s~výpisem adresářů i~nebezpečná deserializace \texttt{torch.load} bez omezení vah. Kontrakt sjednocuje tři výměnné backendy:
 
-\textbf{Omezení:}
-Mohou se vyskytnout falešně pozitivní (nesprávné rozpoznání běžné činnosti jako hrozby) a falešně negativní (přehlédnutí skutečných hrozeb).
+\begin{itemize}
+    \item \texttt{SoupServerBackend}: Odesílá dotazy na~OpenAI-kompatibilní rozhraní \texttt{/v1/chat/completions} provozované příkazem \texttt{soup serve}, vynucuje deterministický JSON výstup (\texttt{temperature = 0.0}), bezpečně odstraňuje případné bloky Markdown a~mapuje predikovanou třídu a~jistotu na~vektor pravděpodobností.
+    \item \texttt{ONNXClassifierBackend}: Umožňuje nasadit na~CPU kompaktní destilovaný sekvenční klasifikátor (například \texttt{distilbert-base-uncased} vyexportovaný funkcí \texttt{export\_waf\_bundle()} nebo funkcí \texttt{train\_sequence\_classifier()} do formátu ONNX Runtime s~volitelnou INT8 kvantizací) s~knihovnou \texttt{tokenizers} a~zámkem zajišťujícím vláknovou bezpečnost při souběžném zpracování.
+    \item \texttt{SafetensorsClassifierBackend}: Načítá knihovny \texttt{torch} a~\texttt{transformers} až při explicitní inicializaci (\uv{lazy import}), takže čistě signaturové či ONNX nasazení nevyžaduje přítomnost plného PyTorch v~operační paměti.
+\end{itemize}
 
+Zásadním zlepšením oproti původní verzi je sjednocení formátu vstupu funkcí \texttt{format\_classifier\_input()} do tvaru \texttt{[METHOD] ... [URI] ... [BODY] ...} a~explicitní evidence legitimních tříd (\texttt{benign\_labels}). Tím byla odstraněna chyba starší implementace, kdy byly legitimní \texttt{POST} požadavky chybně blokovány, protože kontrola třídy \texttt{goodqueries} probíhala pouze ve větvi pro \texttt{GET}. Pro snížení latence využívá \texttt{AIClassifierInspector} vláknově bezpečnou LRU mezipaměť (\texttt{ai\_cache\_size = 2048}) pro požadavky \texttt{GET} bez těla, přeskakuje binární obsah a~kořenovou cestu \texttt{/} a~v~případě výpadku či vypršení časového limitu backendu přechází do režimu \uv{fail-open}, aby nezpůsobil nedostupnost chráněné aplikace.
 
-\subsubsection{Hybrid WAF}
-Bezpečnostní mechanismus, který kombinuje silné stránky přístupů WAF založených na signatuře a umělou inteligenci. Tento hybridní model je navržen tak, aby zlepšil celkové schopnosti detekce narušení tím, že řeší omezení jednotlivých metod.
+\section{Logování, telemetrie a experimentální vyhodnocení}
 
-Hybrid je velmi užitečné využívat, ale zabere hodně času si vytrénovat vlastní model od nuly. Proto jsem využil model \textit{distilbert-base-uncased}, který jsem dotrénoval.
+\subsection{Strukturované auditní logování a~redakce citlivých dat}
 
-\newpage
-\begin{figure}
-    \centering
-    \includegraphics[width=1\linewidth]{img/AIArchitectureWAF.png}
-    \caption{Architektura Hybrid WAF}
-    \label{fig:enter-label}
-\end{figure}
+Detailní záznam bezpečnostních událostí je nezbytný pro forenzní analýzu incidentů i~průběžné ladění pravidel. Modul \texttt{StructuredAuditLogger} (\texttt{src/ai\_waf/runtime/telemetry.py}) generuje pro každou vyhodnocenou transakci strukturovaný JSON záznam na~jeden řádek (JSONL). Každý záznam nese časové razítko v~UTC, korelační \texttt{request\_id}, IP adresu klienta, metodu, původní i~normalizovanou cestu, výsledek inspekce (\texttt{allowed}, \texttt{action}, \texttt{stage}, \texttt{rule\_id}, \texttt{predicted\_label}, \texttt{confidence}, \texttt{latency\_ms}) i~kompletní stopu (\texttt{trace}) průchodu jednotlivými inspektory.
 
-První potřebujeme data. \par
+Z~hlediska ochrany soukromí a~přihlašovacích údajů provádí funkce \texttt{redact\_headers()} automatickou redakci citlivých HTTP hlaviček definovaných v~množině \texttt{DEFAULT\_REDACTED\_HEADERS} (\texttt{authorization}, \texttt{cookie}, \texttt{set-cookie}, \texttt{x-admin-token}, \texttt{x-api-key}, \texttt{proxy-authorization}). Jejich hodnoty jsou před zápisem do auditních logů i~před vykreslením chybové stránky HTTP~\texttt{403} nahrazeny zástupným řetězcem \texttt{[REDACTED]}.
 
+\subsection{Metriky Prometheus, dashboard Grafana a~analytické grafy z~Colabu}
 
-\textbf{Shromažďování a čištění dat:}
+Provozní pozorovatelnost v~reálném čase zajišťuje třída \texttt{WAFMetrics}, která vystavuje textové metriky ve formátu Prometheus na~koncovém bodu \texttt{/metrics} a~agregovaný JSON přehled na~\texttt{/stats}. Sběr pokrývá tři klíčové ukazatele:
+\begin{itemize}
+    \item čítač \texttt{waf\_requests\_total} rozčleněný podle HTTP metody, verdiktu (\texttt{allow}, \texttt{block}, \texttt{log\_only}), fáze pipeline a~identifikátoru pravidla,
+    \item histogram \texttt{waf\_stage\_latency\_seconds} měřící dobu odezvy jednotlivých inspekčních fází i~celé pipeline pro výpočet kvantilů $p_{50}$ a~$p_{95}$,
+    \item histogram \texttt{waf\_ai\_confidence} zachycující rozdělení jistoty predikcí AI klasifikátoru.
+\end{itemize}
 
-Můžeme začít zachycováním a shromažďováním paketů HTTP(S) ze sítě.
-Ze zachycených paketů odstraníme všechny nepodstatné nebo nadbytečné informace, abyste snížili šum. To může zahrnovat vyřazení jiných přenosů než HTTP(S) nebo odstranění nepotřebných polí.
+Kompletní monitorovací prostředí je připraveno v~kontejnerové konfiguraci \texttt{deploy/docker-compose.yml}, kde Prometheus (\texttt{deploy/prometheus.yml}) stahuje metriky z~kontejneru \texttt{ai-waf} každých 5\,s a~Grafana automaticky načítá připravený dashboard \uv{AI-WAF Internet Traffic Flow \& Inspection Pipeline} (\texttt{deploy/grafana/dashboards/waf\_internet\_flow.json}). Dashboard vizualizuje tok internetového provozu v~požadavcích za sekundu podle verdiktu, tok rozhodování napříč fázemi (\texttt{ip\_reputation}, \texttt{signatures}, \texttt{ai\_classifier}, \texttt{response\_leak}), kvantily latence, průběh jistoty AI i~nejčastěji spouštěná pravidla.
 
+Offline diagnostiku kvality trénovaných modelů v~Google Colab následně doplňuje funkce \texttt{generate\_training\_graphs()} (\texttt{src/ai\_waf/training/evaluate.py}), která automaticky vykresluje pět analytických grafů: rozložení tříd v~datasetu (\texttt{class\_distribution.png}), matici záměn (\texttt{confusion\_matrix.png}), kalibrační křivku závislosti $\mathrm{TPR}$ a~$\mathrm{FPR}$ na~rozhodovacím prahu (\texttt{fpr\_tpr\_threshold\_curve.png}), histogram pravděpodobností útoků (\texttt{confidence\_histogram.png}) a~průběh trénovací a~validační ztráty i~metriky $\mathrm{F1}$ (\texttt{training\_history.png}).
 
-\begin{enumerate}
-\item \textbf{HTTP Analýza:}
-K naučení umělé inteligence můžeme využít následující věci:
+\subsection{Klasifikační metriky a~vyhodnocení experimentů}
 
-    \item \textbf{Analýza URL:}
-Vlastnosti související s adresou URL, jako je délka cesty, informace o doméně a přítomnost parametrů dotazu.
-
-    \item \textbf{Délka paketu:}
-Délku užitečného zatížení v paketu HTTP(S). To může být klíčovým ukazatelem toho, zda jsou přenášena data.
-
-    \item \textbf{Přítomnost speciálních znaků:}
-Přítomnost speciálních znaků, technik kódování nebo anomálií, které mohou naznačovat potenciální bezpečnostní problémy.
-
-    \item \textbf{Statistika datového zatížení:}
-Základní statistiky užitečného zatížení, například průměr, medián a směrodatnou odchylku. Neobvykle vysoké nebo nízké hodnoty mohou naznačovat abnormální chování.
-
-    \item \textbf{Frekvence požadavků:}
-Četnost požadavků HTTP(S) v daném časovém rámci. Náhlé nárůsty nebo nepravidelné vzorce.
-
-\end{enumerate}
-
-
-\textbf{Trénování neuronové sítě:} \par
-Pro vytrénování jsem využil databázi fwaf-dataset \cite{fwaf-dataset} a jednu vlastní, kterou jsem vytvořil z listu útoků \cite{swisskyrepo-no-date}. Pro trénování jsem využil dříve zmíněného algoritmu backpropagation z knihovny PyTorch. První jsem vytrénoval neuronovou síť na rozpoznávání URL a později na rozpoznání dat.
-
-Celé trénování proběhlo na mém počítači s grafickou kartou AMD MI25.
-
-
-\textbf{Vyhodnocení a testování:}
-
-Pro vyhodnocení jsem využil knihovny sklearn:
+Pro kvantitativní vyhodnocení úspěšnosti klasifikátorů je využívána knihovna \texttt{scikit-learn} (v~experimentálním vyhodnocení) i~interní modul \texttt{compute\_classification\_metrics()}. V~kódu se standardní metriky počítají s~váženým průměrováním napříč třídami (\texttt{average='weighted'}):
 
 \begin{mintedbox}{python}
 avg_eval_loss = total_eval_loss / len(eval_dataloader)
 accuracy = accuracy_score(all_labels, all_predictions)
-precision, recall, f1, _ = precision_recall_fscore_support(all_labels, all_predictions, average='weighted')
-
-evaluation_results = {
-    'eval_loss': avg_eval_loss,
-    'eval_accuracy': accuracy,
-    'eval_precision': precision,
-    'eval_recall': recall,
-    'eval_f1': f1
-}
-
-print("Evaluation Results:")
-print(evaluation_results)
-
-\end{mintedbox}
-\newpage
-Kde následující funkce by šly vyjádřit pomocí vzorce:
-
-\[Accuracy = \frac{(TP + TN)}{(TP + TN + FP + FN)}\]
-\[Precision = \frac{TP}{(TP + FP)}\]
-\[Recall = \frac{TP}{(TP + FN)}\]
-\[F1Score = 2 * \frac{recall * precision}{recall + precision}\]
-
-Výsledky:
-\begin{mintedbox}{python}
-# url AI
-{
-    'eval_loss': 0.03373437546988807,
-    'eval_accuracy': 0.9939415389740173,
-    'eval_precision': 0.9939939186218505,
-    'eval_recall': 0.9939415389740173,
-    'eval_f1': 0.9939541959255754
-}
-
-# data AI
-{
-    'eval_loss': 0.06734576225195836,
-    'eval_accuracy': 0.9838374717832957,
-    'eval_precision': 0.9840538578454315,
-    'eval_recall': 0.9838374717832957,
-    'eval_f1': 0.9834162528434375
-}
+precision, recall, f1, _ = precision_recall_fscore_support(
+    all_labels, all_predictions, average="weighted"
+)
 \end{mintedbox}
 
+Pro jednotlivé třídy $c \in \{1, \dots, C\}$ s~počty pravdivě pozitivních ($\mathrm{TP}_c$), falešně pozitivních ($\mathrm{FP}_c$) a~falešně negativních ($\mathrm{FN}_c$) případů jsou základní metriky a~jejich vážená víceklasová agregace podle četnosti tříd $N_c$ (kde $N = \sum_{c=1}^{C} N_c$) definovány takto:
 
-% Mimo jiné musíme zvážit mnohé problémy a výzvy, které zahrnuje IDS/IPS.
+\[
+\mathrm{Accuracy} = \frac{\sum_{c=1}^{C} \mathrm{TP}_c}{N}, \qquad
+\mathrm{Precision}_c = \frac{\mathrm{TP}_c}{\mathrm{TP}_c + \mathrm{FP}_c}, \qquad
+\mathrm{Recall}_c = \frac{\mathrm{TP}_c}{\mathrm{TP}_c + \mathrm{FN}_c},
+\]
+\[
+\mathrm{F1}_c = 2 \cdot \frac{\mathrm{Precision}_c \cdot \mathrm{Recall}_c}{\mathrm{Precision}_c + \mathrm{Recall}_c}, \qquad
+\mathrm{Metric}_{\mathrm{weighted}} = \sum_{c=1}^{C} \frac{N_c}{N}\,\mathrm{Metric}_c.
+\]
 
-\newpage
-\subsubsection{Výzvy a zvážení}
+V~binárním rozlišení útoku proti legitimnímu provozu odpovídá $\mathrm{Accuracy} = \frac{\mathrm{TP} + \mathrm{TN}}{\mathrm{TP} + \mathrm{TN} + \mathrm{FP} + \mathrm{FN}}$, zatímco míra falešných poplachů používaná při kalibraci prahu je dána vztahem $\mathrm{FPR} = \frac{\mathrm{FP}}{\mathrm{FP} + \mathrm{TN}}$.
 
-\textbf{Zpracování požadavků v reálném čase:}
+Naměřené referenční výsledky úvodního benchmarku modelu \texttt{distilbert-base-uncased} na~datech \texttt{fwaf-dataset} a~\texttt{PayloadsAllTheThings} (trénovaného na~GPU AMD MI25 odděleně pro URL dotazy a~datové payloady) shrnuje tabulka~\ref{tab:distilbert-results}.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Výsledky referenčního vyhodnocení klasifikátoru DistilBERT pro URL a~těla požadavků}
+    \label{tab:distilbert-results}
+    \begin{tabular}{lccccc}
+        \hline
+        Klasifikátor & \texttt{eval\_loss} & $\mathrm{Accuracy}$ & $\mathrm{Precision}_{\mathrm{w}}$ & $\mathrm{Recall}_{\mathrm{w}}$ & $\mathrm{F1}_{\mathrm{w}}$ \\
+        \hline
+        URL model & $0{,}0337$ & $0{,}9939$ & $0{,}9940$ & $0{,}9939$ & $0{,}9940$ \\
+        Datový model & $0{,}0673$ & $0{,}9838$ & $0{,}9841$ & $0{,}9838$ & $0{,}9834$ \\
+        \hline
+    \end{tabular}
+\end{table}
+
+Vysoké hodnoty metrik v~tabulce~\ref{tab:distilbert-results} ($\mathrm{F1}_{\mathrm{w}} = 0{,}9940$ pro URL a~$0{,}9834$ pro datová zatížení) potvrzují, že sekvenční modely typu Transformer dokážou velmi přesně oddělovat legitimní dotazy od škodlivých payloadů. Nová modulární pipeline tento základ dále rozšiřuje sjednocením metody, URI a~těla do jednoho vstupu, jemným laděním většího modelu \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} v~\texttt{soup-cli}, průměrováním vah metodou \texttt{greedy\_soup} a~kalibrací prahu proti falešným poplachům.
+
+\subsection{Inženýrské kompromisy mezi latencí v~reálném čase a~falešnými poplachy}
+
+Nasazení AI v~cestě síťového provozu vždy vyžaduje vyvážení tří protichůdných požadavků: nízké latence zpracování, vysoké detekční citlivosti vůči novým útokům a~minimální míry falešně pozitivních blokací legitimních požadavků:
 
 \begin{itemize}
- \item \textbf{Výzva:} Systémy WAF musí zpracovávat a analyzovat síťový provoz nebo činnost systému v reálném čase, aby mohly účinně odhalovat hrozby a reagovat na ně. Vysokorychlostní sítě a velké objemy dat mohou zatížit možnosti zpracování.
-
- \item \textbf{Zvážení:} Použití optimalizovaných algoritmů, hardwarové akcelerace a efektivních technik zpracování dat může zvýšit možnosti zpracování dat v reálném čase.
+    \item \textbf{Zpracování v~reálném čase vs.~hloubka analýzy:} Přímé volání čtyřmiliardového jazykového modelu na~každý statický či triviální požadavek by přineslo nepřijatelnou latenci. Vrstvená architektura \texttt{WAFPipeline} proto nejprve vyhodnotí $O(1)$ reputaci IP a~přednahrané signatury v~operační paměti; teprve zbývající požadavky směřují do AI fáze. Navíc lze zvolit buď vzdálený GPU inference server (\texttt{SoupServerBackend}), nebo lokální CPU destilaci do ONNX Runtime (\texttt{ONNXClassifierBackend}) v~kombinaci s~LRU mezipamětí pro bezstavové požadavky \texttt{GET}.
+    \item \textbf{Kvalita trénovacích dat vs.~falešné poplachy:} Nedostatečná diverzita legitimních požadavků v~trénovacích datech vede k~blokování běžného provozu obsahujícího speciální znaky nebo JSON fragmenty. Riziko je v~systému snižováno vyvažováním tříd (\texttt{--max-per-class}), generováním hraničních legitimních i~útočných vzorků (\texttt{HERETIC\_GENERATION\_PROMPTS}), kalibrací rozhodovacího prahu na~$\mathrm{FPR} \le 1\,\%$ a~možností bezpečného ověření ve stínovém režimu (\texttt{block\_requests = false}) před zapnutím aktivního blokování.
 \end{itemize}
-
-
-\textbf{Kvalita a množství školicích dat:}
-
-\begin{itemize}
- \item \textbf{Výzva:} Systémy založené na umělé inteligenci vyžadují kvalitní tréninková data, aby bylo možné stanovit přesné výchozí hodnoty normálního chování. Nedostatečná nebo nepřesná tréninková data mohou vést k vysoké míře falešně pozitivních nebo negativních výsledků.
-
- \item \textbf{Zvážení:} Shromažďování reprezentativních a různorodých souborů trénovacích dat, pravidelná aktualizace trénovacích dat s ohledem na změny v prostředí sítě nebo systému a používání technik předzpracování dat k odstranění šumu může zlepšit kvalitu a relevanci trénovacích dat.
-\end{itemize}
-
 
 \chapter{Závěr}
 \thispagestyle{fancy}
-% Shrnutí hlavních zjištění a dosažených výsledků.
-% Diskuse o důležitosti pravidelného monitorování a aktualizací bezpečnostních opatření.
-V této práci je ukázáno, že vytvoření komplexního bezpečnostního systému pro serverové prostředí je nejen možné, ale i vysoce efektivní při využití kombinace více vrstev ochrany, včetně WAF, iptables a statické analýzy zranitelností. Kvalitní bezpečnostní architektura může výrazně snížit riziko úspěšných kybernetických útoků, jako jsou XSS, XXE, CSRF, DDoS nebo SQL injection.
 
-Absence dostatečných bezpečnostních opatření činí servery zranitelnými vůči celé řadě hrozeb, což může vést k závažným důsledkům – od finančních ztrát přes poškození pověsti až po právní postihy. Vhodně navržený systém ochrany, postavený na otevřených technologiích a rozšiřitelný o umělou inteligenci, tak představuje důležitý krok k odolnějšímu a bezpečnějšímu digitálnímu prostředí. \cite{harper-2018}
+V~této práci jsme ukázali, že návrh a~implementace komplexního vícevrstvého systému ochrany pro webové a~serverové prostředí jsou v~praxi nejen proveditelné, ale při vhodné kombinaci technologií i~vysoce účinné. Propojením automatizované statické analýzy zranitelností v~CI/CD (Snyk), nápravných opatření na~úrovni aplikačního kódu (ochrana proti CSRF), síťového filtrování na~úrovni jádra (\texttt{nftables} a~bezpečné režimy \texttt{iptables}) a~hybridní aplikační inspekce v~systému AI-WAF lze zásadně snížit riziko úspěšných kybernetických útoků typu XSS, XXE, CSRF, DDoS či SQL injection.
 
-Celý kód je veřejně dostupný zde:
-\href{https://github.com/BitR13x/AI-WAF}{https://github.com/BitR13x/AI-WAF}
+Zásadním přínosem přepracované modulární architektury je přechod od izolovaných skriptů k~jednotné asynchronní pipeline \texttt{WAFPipeline} s~kanonickou normalizací vstupů, paměťovým přednačtením signatur a~reputace IP adres, řízením aktivního či stínového režimu blokování za běhu (\texttt{block\_requests}) a~rozšiřitelnou podporou strojového učení. Zatímco základní pravděpodobnostní model \texttt{MultinomialNB} posloužil k~ověření limitů přístupu \uv{bag-of-words}, nasazení sekvenčních modelů Transformer a~jemné ladění otevřeného modelu \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} prostřednictvím \texttt{soup-cli}, Greedy Model Soup a~exportu do ONNX umožňují zachytit i~obfuskované a~dosud neznámé útoky při zachování kontroly nad falešnými poplachy.
 
+Absence dostatečných bezpečnostních opatření činí servery zranitelnými vůči celé řadě hrozeb, což může vést k~závažným důsledkům -- od finančních ztrát přes poškození pověsti až po právní postihy \cite{harper-2018}. Dlouhodobá účinnost obrany proto vyžaduje nejen samotné nasazení WAF, ale také průběžné sledování metrik v~systémech Prometheus a~Grafana, pravidelnou aktualizaci seznamů hrozeb i~periodickou rekalibraci modelů nad aktuálním provozem. Vhodně navržený systém ochrany postavený na~otevřených technologiích a~rozšiřitelný o~umělou inteligenci tak představuje důležitý krok k~odolnějšímu a~bezpečnějšímu digitálnímu prostředí.
+
+Veškerý zdrojový kód systému AI-WAF, konfigurační soubory, testy i~trénovací poznámkový blok jsou veřejně dostupné v~repozitáři na~adrese \url{https://github.com/BitR13x/AI-WAF}.
 
