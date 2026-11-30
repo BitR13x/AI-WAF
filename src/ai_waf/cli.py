@@ -1,0 +1,150 @@
+"""Typer CLI entrypoint for serving AI-WAF, checking payloads, and syncing rules."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import typer
+import uvicorn
+
+from ai_waf.core.normalizer import build_request_context
+from ai_waf.runtime.config import load_config
+from ai_waf.runtime.proxy_app import build_pipeline, create_app
+from ai_waf.runtime.updater import sync_rules as run_sync_rules
+
+app = typer.Typer(
+    name="ai-waf",
+    help="Modular hybrid signature and AI Web Application Firewall.",
+    no_args_is_help=True,
+)
+
+
+@app.command("serve")
+def serve(
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to waf.yaml."),
+    host: str | None = typer.Option(None, "--host", help="Bind host address."),
+    port: int | None = typer.Option(None, "--port", help="Bind port number."),
+    upstream: str | None = typer.Option(None, "--upstream", help="Upstream base URL."),
+    block: bool | None = typer.Option(
+        None,
+        "--block/--no-block",
+        help="Enable or disable active 403 blocking (detect-only when --no-block).",
+    ),
+    rules_dir: Path | None = typer.Option(None, "--rules-dir", help="Rules directory."),
+    model_dir: Path | None = typer.Option(None, "--model-dir", help="Model bundle directory."),
+    enable_ai: bool | None = typer.Option(
+        None, "--enable-ai/--disable-ai", help="Enable or disable AI classification stage."
+    ),
+    tls_certfile: Path | None = typer.Option(None, "--tls-certfile", help="TLS certificate path."),
+    tls_keyfile: Path | None = typer.Option(None, "--tls-keyfile", help="TLS private key path."),
+) -> None:
+    """Start the FastAPI/Uvicorn AI-WAF reverse proxy and ForwardAuth service."""
+    cfg = load_config(config)
+    if host is not None:
+        cfg.listen_host = host
+    if port is not None:
+        cfg.listen_port = port
+    if upstream is not None:
+        cfg.upstream_url = upstream
+    if block is not None:
+        cfg.block_requests = block
+    if rules_dir is not None:
+        cfg.rules_dir = rules_dir
+    if model_dir is not None:
+        cfg.model_dir = model_dir
+    if enable_ai is not None:
+        cfg.enable_ai = enable_ai
+    if tls_certfile is not None:
+        cfg.tls_certfile = tls_certfile
+    if tls_keyfile is not None:
+        cfg.tls_keyfile = tls_keyfile
+
+    if (cfg.tls_certfile is None) != (cfg.tls_keyfile is None):
+        raise typer.BadParameter("Both --tls-certfile and --tls-keyfile must be provided together.")
+
+    asgi_app = create_app(cfg)
+    uvicorn_kwargs: dict[str, object] = {
+        "host": cfg.listen_host,
+        "port": cfg.listen_port,
+    }
+    if cfg.tls_certfile is not None and cfg.tls_keyfile is not None:
+        uvicorn_kwargs["ssl_certfile"] = str(cfg.tls_certfile)
+        uvicorn_kwargs["ssl_keyfile"] = str(cfg.tls_keyfile)
+    uvicorn.run(asgi_app, **uvicorn_kwargs)
+
+
+@app.command("check-payload")
+def check_payload(
+    target: str | None = typer.Argument(None, help="Optional request URI path/query to inspect."),
+    method: str = typer.Option("GET", "--method", "-m", help="HTTP method."),
+    path: str = typer.Option("/", "--path", "-p", help="Request URI path and query."),
+    body: str = typer.Option("", "--body", "-b", help="Request body text."),
+    user_agent: str = typer.Option("Mozilla/5.0", "--user-agent", "-A", help="User-Agent header."),
+    client_ip: str = typer.Option("127.0.0.1", "--client-ip", help="Client IP address."),
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to waf.yaml."),
+    rules_dir: Path | None = typer.Option(None, "--rules-dir", help="Rules directory."),
+    block: bool | None = typer.Option(
+        None, "--block/--no-block", help="Override blocking vs detect-only mode."
+    ),
+) -> None:
+    """Evaluate a single request payload offline through the configured WAFPipeline."""
+    cfg = load_config(config)
+    if rules_dir is not None:
+        cfg.rules_dir = rules_dir
+    if block is not None:
+        cfg.block_requests = block
+
+    resolved_path = target if (target is not None and path == "/") else path
+    headers = {"User-Agent": user_agent} if user_agent else {}
+    ctx = build_request_context(
+        method=method,
+        raw_path=resolved_path,
+        headers=headers,
+        raw_body=body.encode("utf-8"),
+        client_ip=client_ip,
+    )
+    pipeline = build_pipeline(cfg)
+    decision, trace = pipeline.evaluate_request(ctx)
+
+    summary = {
+        "allowed": decision.allowed,
+        "action": decision.action,
+        "stage": decision.stage,
+        "rule_id": decision.rule_id,
+        "reason": decision.reason,
+        "trace": [
+            {
+                "stage": item.stage,
+                "allowed": item.allowed,
+                "action": item.action,
+                "rule_id": item.rule_id,
+            }
+            for item in trace
+        ],
+    }
+    typer.echo(json.dumps(summary, indent=2))
+    if not decision.allowed:
+        raise typer.Exit(code=1)
+
+
+@app.command("sync-rules")
+def sync_rules(
+    config: Path | None = typer.Option(None, "--config", "-c", help="Path to waf.yaml."),
+    rules_dir: Path | None = typer.Option(None, "--rules-dir", help="Rules directory."),
+    timeout: float = typer.Option(15.0, "--timeout", help="HTTP request timeout in seconds."),
+) -> None:
+    """Download latest threat feeds into the rules directory atomically."""
+    cfg = load_config(config)
+    target_rules_dir = rules_dir if rules_dir is not None else cfg.rules_dir
+    results = run_sync_rules(target_rules_dir, timeout=timeout)
+    failed = [str(dest) for dest, ok in results.items() if not ok]
+    for dest, ok in results.items():
+        status = "OK" if ok else "FAILED"
+        typer.echo(f"{status}: {dest}")
+    if failed:
+        raise typer.Exit(code=1)
+
+
+if __name__ == "__main__":
+    app()

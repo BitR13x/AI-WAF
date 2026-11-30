@@ -92,7 +92,6 @@
             background-color: #7a2d92;
         }
 
-
         a {
             color: #3498db;
             text-decoration: none;
@@ -113,10 +112,11 @@
                 font-size: 1rem;
             }
         }
-        @media (max-width: 480px){
-           .container{
-             width: 95%;
-           }
+
+        @media (max-width: 480px) {
+            .container {
+                width: 95%;
+            }
         }
     </style>
 </head>
@@ -128,25 +128,39 @@
         <p>If you believe this is an error, please contact the website administrator and provide the following details:</p>
 
         <button id="show-details">Show Details</button>
-        <div id="error-details">
-            </div>
+        <div id="error-details"></div>
         <button id="hide-details">Hide Details</button>
 
         <p>You can also try <a href="javascript:history.back()">going back</a> to the previous page.</p>
     </div>
 
+    REPLACE_ME
     <script>
         const errorDetailsDiv = document.getElementById("error-details");
         const showDetailsButton = document.getElementById("show-details");
         const hideDetailsButton = document.getElementById("hide-details");
 
-        function displayErrorDetails() {
-            let detailsHTML = "<h3>Error Details:</h3><ul>";
-            for (const key in window.errorDetails) {
-                detailsHTML += `<li><strong>${key}:</strong> ${window.errorDetails[key]}</li>`;
+        function renderErrorDetails() {
+            errorDetailsDiv.textContent = "";
+            const heading = document.createElement("h3");
+            heading.textContent = "Error Details:";
+            const list = document.createElement("ul");
+            const details = window.errorDetails || {};
+            for (const [key, value] of Object.entries(details)) {
+                const item = document.createElement("li");
+                const label = document.createElement("strong");
+                label.textContent = `${key}: `;
+                const valText = typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
+                item.appendChild(label);
+                item.appendChild(document.createTextNode(valText));
+                list.appendChild(item);
             }
-            detailsHTML += "</ul>";
-            errorDetailsDiv.innerHTML = detailsHTML;
+            errorDetailsDiv.appendChild(heading);
+            errorDetailsDiv.appendChild(list);
+        }
+
+        function displayErrorDetails() {
+            renderErrorDetails();
             errorDetailsDiv.style.display = "block";
             showDetailsButton.style.display = "none";
             hideDetailsButton.style.display = "inline-block";
@@ -160,18 +174,7 @@
 
         showDetailsButton.addEventListener("click", displayErrorDetails);
         hideDetailsButton.addEventListener("click", hideErrorDetails);
-
-
-        // Populate error details (for demonstration purposes)
-        window.onload = function() {
-            let detailsHTML = "<h3>Error Details:</h3><ul>";
-            for (const key in window.errorDetails) {
-                detailsHTML += `<li><strong>${key}:</strong> ${window.errorDetails[key]}</li>`;
-            }
-            detailsHTML += "</ul>";
-            errorDetailsDiv.innerHTML = detailsHTML;
-        };
+        window.addEventListener("load", renderErrorDetails);
     </script>
-    REPLACE_ME
 </body>
 </html>
