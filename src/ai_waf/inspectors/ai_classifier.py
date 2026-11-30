@@ -6,8 +6,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 import json
 import logging
+import math
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Literal, Protocol
 
@@ -124,13 +126,15 @@ class ONNXClassifierBackend:
 
         resolved_tokenizer = tokenizer_path / "tokenizer.json" if tokenizer_path.is_dir() else tokenizer_path
         self._tokenizer = Tokenizer.from_file(str(resolved_tokenizer))
+        self._tokenizer_lock = threading.Lock()
         self._session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
         self._input_names = {inp.name for inp in self._session.get_inputs()}
 
     def predict_proba(self, text: str, max_length: int) -> list[float]:
         """Tokenize text, run ONNX session, and return softmax class probabilities."""
-        self._tokenizer.enable_truncation(max_length=max_length)
-        encoding = self._tokenizer.encode(text)
+        with self._tokenizer_lock:
+            self._tokenizer.enable_truncation(max_length=max_length)
+            encoding = self._tokenizer.encode(text)
 
         ids = encoding.ids or [0]
         attention_mask = encoding.attention_mask or [0]
@@ -217,10 +221,21 @@ class SoupServerBackend:
             parsed = None
 
         if isinstance(parsed, dict) and "label" in parsed:
-            raw_label = str(parsed["label"]).strip().lower()
+            raw_label_val = parsed["label"]
+            if not isinstance(raw_label_val, str):
+                raise ValueError(f"Invalid label in soup server response: {raw_label_val!r}")
+            raw_label = raw_label_val.strip().lower()
             if raw_label in self._lower_label2id:
                 raw_conf = parsed.get("confidence", 0.95)
-                confidence = min(1.0, max(0.0, float(raw_conf)))
+                if raw_conf is None or isinstance(raw_conf, bool):
+                    raise ValueError(f"Invalid confidence in soup server response: {raw_conf!r}")
+                try:
+                    conf_val = float(raw_conf)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid confidence in soup server response: {raw_conf!r}") from exc
+                if not math.isfinite(conf_val):
+                    raise ValueError(f"Non-finite confidence in soup server response: {raw_conf!r}")
+                confidence = min(1.0, max(0.0, conf_val))
                 return self._lower_label2id[raw_label], confidence
 
         lowered = cleaned.lower()
@@ -240,6 +255,24 @@ class SoupServerBackend:
         probs = [remainder] * self._num_classes
         probs[target_idx] = confidence
         return probs
+
+    @staticmethod
+    def _extract_choice_content(data: Any) -> str:
+        if not isinstance(data, Mapping):
+            raise ValueError(f"Expected JSON object from soup server, got {type(data).__name__}")
+        choices = data.get("choices")
+        if not isinstance(choices, Sequence) or isinstance(choices, (str, bytes)) or not choices:
+            raise ValueError("Soup server response missing non-empty 'choices' list")
+        first = choices[0]
+        if not isinstance(first, Mapping):
+            raise ValueError("Soup server choice entry must be a JSON object")
+        message = first.get("message")
+        if not isinstance(message, Mapping) or "content" not in message:
+            raise ValueError("Soup server choice entry missing 'message.content'")
+        content = message["content"]
+        if not isinstance(content, str):
+            raise ValueError(f"Soup server 'message.content' must be a string, got {type(content).__name__}")
+        return content
 
     def predict_proba(self, text: str, max_length: int) -> list[float]:
         """Query the OpenAI-compatible chat completions endpoint and map response to probabilities."""
@@ -265,7 +298,7 @@ class SoupServerBackend:
         response = self._client.post(self.endpoint_url, json=payload, timeout=self.timeout)
         response.raise_for_status()
         data = response.json()
-        content = str(data["choices"][0]["message"]["content"])
+        content = self._extract_choice_content(data)
         target_idx, confidence = self._resolve_label_and_confidence(content)
         return self._build_probability_vector(target_idx, confidence)
 
@@ -287,6 +320,7 @@ class AIClassifierInspector:
         self._cache: LRUCache[str, Decision] | None = (
             LRUCache(maxsize=cache_size) if cache_size > 0 else None
         )
+        self._cache_lock = threading.Lock()
 
     @classmethod
     def from_directory(
@@ -349,7 +383,8 @@ class AIClassifierInspector:
         classifier_text = self._format_input(ctx)
         is_cacheable = ctx.method.upper() == "GET" and not ctx.raw_body
         if is_cacheable and self._cache is not None:
-            cached = self._cache.get(classifier_text)
+            with self._cache_lock:
+                cached = self._cache.get(classifier_text)
             if cached is not None:
                 return replace(cached, latency_ms=(time.perf_counter() - started) * 1000.0)
 
@@ -413,6 +448,7 @@ class AIClassifierInspector:
             )
 
         if is_cacheable and self._cache is not None:
-            self._cache[classifier_text] = decision
+            with self._cache_lock:
+                self._cache[classifier_text] = decision
 
         return decision
