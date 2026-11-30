@@ -1,0 +1,35 @@
+# SQL Injection signatures for URL and body inspection
+# Classic boolean-based
+' or '1'='1
+' or 1=1
+or 1=1--
+or 1=1#
+' or 'x'='x
+# UNION-based
+union select
+union all select
+union+select
+# Stacked queries
+; drop table
+; insert into
+; delete from
+; update set
+# Comment terminators after injection
+1=1--
+1=1#
+1=1/*
+# Blind SQLi
+' and sleep(
+and sleep(
+waitfor delay
+benchmark(
+# Error-based
+extractvalue(
+updatexml(
+# Common targets
+select username
+select password
+select * from
+from information_schema
+from users
+from accounts

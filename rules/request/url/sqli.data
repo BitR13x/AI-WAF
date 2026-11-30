@@ -1,0 +1,38 @@
+# SQL Injection signatures for URL path and query string inspection
+' or '1'='1
+' or 1=1
+or 1=1--
+or 1=1#
+union select
+union all select
+union+select
+; drop table
+; insert into
+; delete from
+1=1--
+1=1#
+select username
+select password
+select * from
+from information_schema
+extractvalue(
+updatexml(
+and sleep(
+waitfor delay
+benchmark(
+
+# Command substitution in URL/query string
+`whoami`
+`id`
+`uname
+`cat /
+$(curl
+$(wget
+$(bash
+$(sh 
+$(nc 
+# Stacked query injection in URL
+; drop table
+; insert into
+; delete from
+; update set

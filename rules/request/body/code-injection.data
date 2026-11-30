@@ -1,0 +1,35 @@
+# Generic code injection patterns for request body inspection
+
+# PHP code execution
+<?php
+<?=
+eval(
+assert(
+preg_replace(
+system(
+passthru(
+exec(
+shell_exec(
+popen(
+proc_open(
+
+# ASP/ASPX code execution
+<%eval
+<%execute
+<%response.write
+<script runat=server
+
+# Template injection
+{{7*7}}
+${7*7}
+#{7*7}
+<%= 7*7 %>
+
+# Shell command substitution in body
+$(curl
+$(wget
+$(bash
+$(sh 
+`whoami`
+`id`
+`cat /etc/passwd`
