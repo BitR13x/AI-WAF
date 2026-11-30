@@ -405,8 +405,18 @@ def test_cli_check_payload_serve_sync_and_legacy_shims(tmp_path: Path, monkeypat
     proxy_calls: list[dict] = []
     monkeypatch.setattr(proxy.uvicorn, "run", lambda app_obj, **kwargs: proxy_calls.append({"app": app_obj, **kwargs}))
     proxy.run(
-        use_https=True,
-        argv=["--port", "8443", "--hostname", "127.0.0.1:8000", "--no-block"],
+        USE_HTTPS=True,
+        argv=[
+            "--port",
+            "8443",
+            "--hostname",
+            "127.0.0.1:8000",
+            "--no-block",
+            "--certfile",
+            "cert.pem",
+            "--keyfile",
+            "key.pem",
+        ],
     )
     assert len(proxy_calls) == 1
     assert proxy_calls[0]["port"] == 8443
@@ -414,9 +424,168 @@ def test_cli_check_payload_serve_sync_and_legacy_shims(tmp_path: Path, monkeypat
     assert proxy_calls[0]["ssl_keyfile"] == "key.pem"
     assert proxy_calls[0]["app"].state.pipeline.block_requests is False
 
+    # USE_HTTPS=True without certfile/keyfile fails fast
+    with pytest.raises(ValueError):
+        proxy.run(USE_HTTPS=True, argv=["--port", "8443"])
+
+    # Unpaired --certfile without --keyfile fails fast
+    with pytest.raises(ValueError):
+        proxy.run(argv=["--certfile", "cert.pem"])
+
+    # Config-provided TLS (waf.yaml / AI_WAF_TLS_*) is honored even when USE_HTTPS=False
+    tls_cfg = tmp_path / "tls_waf.yaml"
+    tls_cfg.write_text(
+        f"rules_dir: {REPO_ROOT / 'rules'}\ntls_certfile: {tmp_path / 'srv.crt'}\ntls_keyfile: {tmp_path / 'srv.key'}\n",
+        encoding="utf-8",
+    )
+    proxy_calls.clear()
+    proxy.run(USE_HTTPS=False, argv=["--config", str(tls_cfg)])
+    assert len(proxy_calls) == 1
+    assert proxy_calls[0]["ssl_certfile"] == str(tmp_path / "srv.crt")
+    assert proxy_calls[0]["ssl_keyfile"] == str(tmp_path / "srv.key")
+
     # Verify custom_waf compatibility shim does not import torch
     assert hasattr(custom_waf, "SignatureInspector")
     assert hasattr(custom_waf, "ResponseLeakInspector")
     assert hasattr(custom_waf, "AIClassifierInspector")
     assert hasattr(custom_waf, "ModelManifest")
     assert "torch" not in sys.modules
+
+
+@pytest.mark.anyio
+async def test_reverse_proxy_deduplicates_case_variant_forwarded_headers():
+    seen_headers: list[list[tuple[str, str]]] = []
+
+    async def mock_upstream(request: httpx.Request) -> httpx.Response:
+        seen_headers.append([(k.lower(), v) for k, v in request.headers.multi_items()])
+        return httpx.Response(200, json={"ok": True})
+
+    upstream_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(mock_upstream), base_url="http://upstream.local"
+    )
+    cfg = WAFConfig(
+        block_requests=True,
+        upstream_url="http://upstream.local",
+        rules_dir=REPO_ROOT / "rules",
+        block_template_path=REPO_ROOT / "page" / "error.html",
+    )
+    app = create_app(cfg, http_client=upstream_client)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("198.51.100.42", 43210)),
+        base_url="http://waf.local",
+    ) as client:
+        r1 = await client.get(
+            "/api/items",
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "x-forwarded-for": "10.0.0.1, 10.0.0.2",
+                "x-request-id": "req-abc-123",
+            },
+        )
+        assert r1.status_code == 200
+
+        r2 = await client.get(
+            "/api/items",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        assert r2.status_code == 200
+
+    assert len(seen_headers) == 2
+    first_pairs = seen_headers[0]
+    assert [v for k, v in first_pairs if k == "x-forwarded-for"] == ["10.0.0.1, 10.0.0.2"]
+    assert [v for k, v in first_pairs if k == "x-request-id"] == ["req-abc-123"]
+
+    second_pairs = seen_headers[1]
+    assert [v for k, v in second_pairs if k == "x-forwarded-for"] == ["198.51.100.42"]
+    assert len([v for k, v in second_pairs if k == "x-request-id"]) == 1
+
+    await upstream_client.aclose()
+
+
+@pytest.mark.anyio
+async def test_reverse_proxy_trust_proxy_headers_spoofing_and_forward_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    for sub in ("blacklist", "request/url", "request/agents", "request/body", "response/errors"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    (tmp_path / "whitelist.txt").write_text("", encoding="utf-8")
+    (tmp_path / "blacklist" / "compromised-ips.txt").write_text("203.0.113.99\n", encoding="utf-8")
+
+    monkeypatch.delenv("AI_WAF_TRUST_PROXY_HEADERS", raising=False)
+    assert load_config(REPO_ROOT / "config" / "waf.yaml").trust_proxy_headers is False
+    monkeypatch.setenv("AI_WAF_TRUST_PROXY_HEADERS", "true")
+    assert load_config(REPO_ROOT / "config" / "waf.yaml").trust_proxy_headers is True
+    monkeypatch.delenv("AI_WAF_TRUST_PROXY_HEADERS", raising=False)
+
+    async def ok_upstream(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"ok": True})
+
+    upstream_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(ok_upstream), base_url="http://upstream.local"
+    )
+
+    # 1. Direct reverse proxy (trust_proxy_headers=False): spoofed X-Forwarded-For / X-Real-IP cannot evade blacklist
+    cfg_untrusted = WAFConfig(
+        block_requests=True,
+        trust_proxy_headers=False,
+        upstream_url="http://upstream.local",
+        rules_dir=tmp_path,
+        block_template_path=REPO_ROOT / "page" / "error.html",
+    )
+    app_untrusted = create_app(cfg_untrusted, http_client=upstream_client)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_untrusted, client=("203.0.113.99", 50000)),
+        base_url="http://waf.local",
+    ) as bad_peer_client:
+        spoofed = await bad_peer_client.get(
+            "/ok",
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "X-Forwarded-For": "127.0.0.1",
+                "X-Real-IP": "127.0.0.1",
+            },
+        )
+        assert spoofed.status_code == 403
+        assert spoofed.headers["X-WAF-Rule-ID"] == "IP-BLACKLIST"
+
+        # ForwardAuth (/inspect) still reads X-Forwarded-For even when trust_proxy_headers=False
+        auth_clean = await bad_peer_client.get(
+            "/inspect",
+            headers={
+                "User-Agent": "Mozilla/5.0",
+                "X-Forwarded-Uri": "/ok",
+                "X-Forwarded-For": "198.51.100.10",
+            },
+        )
+        assert auth_clean.status_code == 200
+
+    # 2. Behind trusted proxy (trust_proxy_headers=True): X-Forwarded-For / X-Real-IP determine client IP
+    cfg_trusted = WAFConfig(
+        block_requests=True,
+        trust_proxy_headers=True,
+        upstream_url="http://upstream.local",
+        rules_dir=tmp_path,
+        block_template_path=REPO_ROOT / "page" / "error.html",
+    )
+    app_trusted = create_app(cfg_trusted, http_client=upstream_client)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_trusted, client=("10.0.0.2", 50000)),
+        base_url="http://waf.local",
+    ) as trusted_proxy_client:
+        blocked = await trusted_proxy_client.get(
+            "/ok",
+            headers={"User-Agent": "Mozilla/5.0", "X-Forwarded-For": "203.0.113.99, 10.0.0.2"},
+        )
+        assert blocked.status_code == 403
+        assert blocked.headers["X-WAF-Rule-ID"] == "IP-BLACKLIST"
+
+        allowed = await trusted_proxy_client.get(
+            "/ok",
+            headers={"User-Agent": "Mozilla/5.0", "X-Forwarded-For": "198.51.100.10"},
+        )
+        assert allowed.status_code == 200
+
+    await upstream_client.aclose()

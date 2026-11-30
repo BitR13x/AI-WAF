@@ -124,15 +124,16 @@ def build_pipeline(config: WAFConfig) -> WAFPipeline:
     )
 
 
-def _extract_client_ip(request: Request) -> str:
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
-    real_ip = request.headers.get("x-real-ip")
-    if real_ip and real_ip.strip():
-        return real_ip.strip()
+def _extract_client_ip(request: Request, trust_proxy_headers: bool = False) -> str:
+    if trust_proxy_headers:
+        xff = request.headers.get("x-forwarded-for")
+        if xff:
+            first = xff.split(",", 1)[0].strip()
+            if first:
+                return first
+        real_ip = request.headers.get("x-real-ip")
+        if real_ip and real_ip.strip():
+            return real_ip.strip()
     if request.client and request.client.host:
         return request.client.host
     return "127.0.0.1"
@@ -313,7 +314,7 @@ def create_app(
             raw_path=forwarded_uri,
             headers=dict(request.headers),
             raw_body=raw_body,
-            client_ip=_extract_client_ip(request),
+            client_ip=_extract_client_ip(request, trust_proxy_headers=True),
             request_id=request.headers.get("x-request-id"),
         )
         started = time.perf_counter()
@@ -342,7 +343,9 @@ def create_app(
     async def reverse_proxy(request: Request, full_path: str = "") -> Response:
         raw_body = await request.body()
         raw_path = request.url.path + (f"?{request.url.query}" if request.url.query else "")
-        client_ip = _extract_client_ip(request)
+        client_ip = _extract_client_ip(
+            request, trust_proxy_headers=config.trust_proxy_headers
+        )
         ctx = build_request_context(
             method=request.method,
             raw_path=raw_path,
@@ -366,11 +369,16 @@ def create_app(
         target_path = request.url.path or ("/" + full_path.lstrip("/"))
         query_suffix = f"?{request.url.query}" if request.url.query else ""
         upstream_target = f"{config.upstream_url.rstrip('/')}{target_path}{query_suffix}"
-        forward_headers = {
-            k: v for k, v in request.headers.items() if k.lower() not in _REQUEST_HOP_HEADERS
-        }
+        forward_headers = httpx.Headers(
+            [
+                (k_str, v_bytes.decode("latin-1"))
+                for k_bytes, v_bytes in request.headers.raw
+                if (k_str := k_bytes.decode("latin-1")).lower() not in _REQUEST_HOP_HEADERS
+            ]
+        )
         forward_headers["X-Request-ID"] = ctx.request_id
-        forward_headers.setdefault("X-Forwarded-For", client_ip)
+        if "x-forwarded-for" not in forward_headers:
+            forward_headers["X-Forwarded-For"] = client_ip
 
         try:
             body_arg = (
