@@ -177,3 +177,5 @@ data
 results
 mongo_prep.py
 main.py
+.worktrees
+.superpowers
