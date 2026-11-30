@@ -81,3 +81,21 @@ def test_legacy_iptables_scripts_removed_and_readme_complete():
         "sync_nftables.sh",
     ):
         assert required_token in readme
+
+
+def test_sync_nftables_dry_run_is_idempotent_and_auto_merges():
+    script_path = REPO_ROOT / "deploy/sync_nftables.sh"
+    res = subprocess.run(
+        [str(script_path), "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    out = res.stdout
+
+    assert out.count("auto-merge;") == 2
+    flush_idx = out.index("flush chain inet ai_waf input")
+    wl_rule_idx = out.index("add rule inet ai_waf input ip saddr @whitelist_v4 accept")
+    bl_rule_idx = out.index("add rule inet ai_waf input ip saddr @blacklist_v4 drop")
+    assert flush_idx < wl_rule_idx < bl_rule_idx
+

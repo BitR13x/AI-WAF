@@ -105,21 +105,24 @@ table inet ${NFT_TABLE} {
   set whitelist_v4 {
     type ipv4_addr
     flags interval
+    auto-merge;
   }
 
   set blacklist_v4 {
     type ipv4_addr
     flags interval
+    auto-merge;
   }
 
   chain input {
-    type filter hook input priority filter; policy accept;
-    ip saddr @whitelist_v4 accept
-    ip saddr @blacklist_v4 drop
+    type filter hook input priority 0; policy accept;
   }
 }
+flush chain inet ${NFT_TABLE} input
 flush set inet ${NFT_TABLE} whitelist_v4
 flush set inet ${NFT_TABLE} blacklist_v4
+add rule inet ${NFT_TABLE} input ip saddr @whitelist_v4 accept
+add rule inet ${NFT_TABLE} input ip saddr @blacklist_v4 drop
 EOF
 
   if [[ ${#WHITELIST_IPS[@]} -gt 0 ]]; then
