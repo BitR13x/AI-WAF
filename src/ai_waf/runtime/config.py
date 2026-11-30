@@ -23,6 +23,7 @@ _ENV_FIELD_SPECS: dict[str, tuple[str, str]] = {
     "AI_WAF_ENABLE_RESPONSE_LEAK": ("enable_response_leak", "bool"),
     "AI_WAF_ENFORCE_WHITELIST": ("enforce_whitelist", "bool"),
     "AI_WAF_REQUIRE_USER_AGENT": ("require_user_agent", "bool"),
+    "AI_WAF_TRUST_PROXY_HEADERS": ("trust_proxy_headers", "bool"),
     "AI_WAF_MODEL_DIR": ("model_dir", "opt_str"),
     "AI_WAF_RULES_DIR": ("rules_dir", "str"),
     "AI_WAF_BLOCK_TEMPLATE_PATH": ("block_template_path", "str"),
@@ -57,6 +58,7 @@ class WAFConfig(BaseModel):
     enable_response_leak: bool = True
     enforce_whitelist: bool = False
     require_user_agent: bool = True
+    trust_proxy_headers: bool = False
     model_dir: Path | None = None
     rules_dir: Path = Path("rules")
     block_template_path: Path = Path("page/error.html")

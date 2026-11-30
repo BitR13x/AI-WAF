@@ -76,9 +76,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
 
 
-def run(use_https: bool = False, argv: Sequence[str] | None = None) -> None:
+def run(
+    USE_HTTPS: bool = False,
+    argv: Sequence[str] | None = None,
+    *,
+    use_https: bool | None = None,
+) -> None:
     """Start the AI-WAF ASGI proxy server using Uvicorn."""
     args = parse_args(argv)
+    if (args.certfile is None) != (args.keyfile is None):
+        raise ValueError("Both --certfile and --keyfile must be provided together.")
+
     cfg = load_config(args.config)
     scheme = args.protocol.rstrip(":/") or "http"
     cfg.upstream_url = args.hostname if "://" in args.hostname else f"{scheme}://{args.hostname}"
@@ -87,14 +95,23 @@ def run(use_https: bool = False, argv: Sequence[str] | None = None) -> None:
     if args.block is not None:
         cfg.block_requests = args.block
 
+    certfile = args.certfile if args.certfile is not None else cfg.tls_certfile
+    keyfile = args.keyfile if args.keyfile is not None else cfg.tls_keyfile
+    if (certfile is None) != (keyfile is None):
+        raise ValueError("Both TLS certfile and keyfile must be provided together.")
+
+    https_requested = bool(USE_HTTPS or use_https)
+    if https_requested and (certfile is None or keyfile is None):
+        raise ValueError(
+            "USE_HTTPS=True requires both TLS certfile and keyfile via CLI or config."
+        )
+
     asgi_app = create_app(cfg)
     uvicorn_kwargs: dict[str, object] = {
         "host": cfg.listen_host,
         "port": cfg.listen_port,
     }
-    certfile = args.certfile or (Path("cert.pem") if use_https else cfg.tls_certfile)
-    keyfile = args.keyfile or (Path("key.pem") if use_https else cfg.tls_keyfile)
-    if (use_https or (args.certfile and args.keyfile)) and certfile and keyfile:
+    if certfile is not None and keyfile is not None:
         uvicorn_kwargs["ssl_certfile"] = str(certfile)
         uvicorn_kwargs["ssl_keyfile"] = str(keyfile)
 

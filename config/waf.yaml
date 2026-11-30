@@ -8,6 +8,7 @@ enable_ai: false
 enable_response_leak: true
 enforce_whitelist: false
 require_user_agent: true
+trust_proxy_headers: false
 model_dir: null
 rules_dir: "rules"
 block_template_path: "page/error.html"
