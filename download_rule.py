@@ -1,34 +1,22 @@
-import requests
-from utils import relative_path
-import os
+"""Compatibility wrapper delegating rule downloads to atomic_download_rule."""
 
-def download_file(save_dir: str, url: str) -> None:
-    """ Downloads a file from the specified URL and saves it to the given directory """
-    response = requests.get(url)
-    filename = url.split("/")[-1]
-    file_path = relative_path(os.path.join(save_dir, filename))
+from __future__ import annotations
 
-    # possible improvement: check: hash or last line
-    if response.status_code == 200:
-        if os.path.isfile(file_path):
-            with open(file_path, 'r+') as file:
-                old_content = file.read()
-                if old_content != response.text:
-                    file.seek(0)
-                    file.write(response.text)
-                    file.truncate()
-        else:
-            with open(file_path, "w") as file:
-                file.write(response.text)
+from pathlib import Path
 
-        print(f"Downloaded and saved: {file_path}")
-    else:
-        print(f"Failed to download file: {url} (Status code: {response.status_code})")
+from ai_waf.runtime.updater import DEFAULT_RULE_SOURCES, atomic_download_rule
+
+
+def download_file(save_dir: str, url: str) -> bool:
+    """Download a rule file from url into save_dir atomically."""
+    filename = url.rstrip("/").split("/")[-1] or "rule.txt"
+    dest_path = Path(save_dir) / filename
+    return atomic_download_rule(url, dest_path)
+
 
 if __name__ == "__main__":
-    file_list = ["https://rules.emergingthreats.net/blockrules/compromised-ips.txt"]
-    for url in file_list:
-        download_file("rules/blacklist", url)
-
-# crontab rule to execute every week:
-# 0 0 * * 0 /usr/bin/python /path/to/your/script.py
+    for rel_path, rule_url in DEFAULT_RULE_SOURCES.items():
+        target_dir = str(Path("rules") / rel_path.parent)
+        ok = download_file(target_dir, rule_url)
+        status = "Downloaded" if ok else "Failed"
+        print(f"{status}: {rule_url} -> {target_dir}")
