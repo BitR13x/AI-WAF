@@ -57,6 +57,7 @@ class ModelManifest:
     input_format: InputFormat = "unified"
     endpoint_url: str | None = None
     base_model: str = DEFAULT_BASE_MODEL
+    timeout: float = 5.0
 
     def __post_init__(self) -> None:
         if self.model_type not in {"onnx", "safetensors", "soup_server"}:
@@ -69,6 +70,8 @@ class ModelManifest:
             raise ValueError(f"threshold must be between 0.0 and 1.0, got {self.threshold}")
         if self.max_length <= 0:
             raise ValueError(f"max_length must be positive, got {self.max_length}")
+        if self.timeout <= 0.0:
+            raise ValueError(f"timeout must be positive, got {self.timeout}")
         self.id2label = {int(k): str(v) for k, v in self.id2label.items()}
         self.benign_labels = frozenset(str(label) for label in self.benign_labels)
 
@@ -85,6 +88,7 @@ class ModelManifest:
             "input_format": self.input_format,
             "endpoint_url": self.endpoint_url,
             "base_model": self.base_model,
+            "timeout": self.timeout,
         }
         manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
         return manifest_path
@@ -112,6 +116,7 @@ class ModelManifest:
             input_format=data.get("input_format", "unified"),
             endpoint_url=data.get("endpoint_url"),
             base_model=str(data.get("base_model", DEFAULT_BASE_MODEL)),
+            timeout=float(data.get("timeout", 5.0)),
         )
 
 
@@ -219,7 +224,15 @@ class SoupServerBackend:
         self._num_classes = max(self.label2id.values()) + 1
         self.timeout = timeout
         self.model = model
+        self._owns_client = client is None
         self._client = client if client is not None else httpx.Client(timeout=timeout)
+
+    def __del__(self) -> None:
+        if getattr(self, "_owns_client", False):
+            try:
+                self._client.close()
+            except Exception:
+                pass
 
     def _parse_json_prediction(self, parsed: Any) -> tuple[int, float] | None:
         if not isinstance(parsed, dict) or "label" not in parsed:
@@ -385,6 +398,7 @@ class AIClassifierInspector:
                 endpoint_url=manifest.endpoint_url,
                 label2id=label2id,
                 model=manifest.base_model,
+                timeout=manifest.timeout,
             )
         else:  # pragma: no cover - guarded by ModelManifest
             raise ValueError(f"Unsupported model_type: {manifest.model_type!r}")
@@ -422,7 +436,7 @@ class AIClassifierInspector:
         try:
             probs = self.backend.predict_proba(classifier_text, self.manifest.max_length)
         except (httpx.HTTPError, ValueError, RuntimeError) as exc:
-            logger.warning("AI classifier backend failed; failing open: %s", exc)
+            logger.warning("AI classifier backend failed; failing open: %s", exc, exc_info=True)
             return Decision(
                 allowed=True,
                 action="allow",
