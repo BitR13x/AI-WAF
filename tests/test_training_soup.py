@@ -324,3 +324,77 @@ def test_export_waf_bundle_quantize_int8_and_notebook_valid(tmp_path: Path, monk
     assert manifest.model_type == "onnx"
     assert (tmp_path / "model.quant.onnx").is_file()
     assert quant_calls == [(str(tmp_path / "model.onnx"), str(tmp_path / "model.quant.onnx"), "QInt8")]
+
+
+def test_enriched_corpus_builder_decollision_envelopes_and_zero_leakage(tmp_path: Path):
+    from ai_waf.training.corpus_builder import (
+        ENRICHED_PUBLIC_URLS,
+        build_enriched_waf_corpus,
+        parse_raw_http_requests,
+        wrap_payload_in_http_context,
+    )
+
+    csic_raw = (
+        "GET http://localhost:8080/shop/items?id=10 HTTP/1.1\r\n"
+        "Host: localhost:8080\r\n\r\n"
+        "POST http://localhost:8080/shop/checkout HTTP/1.1\r\n"
+        "Host: localhost:8080\r\n"
+        "Content-Length: 23\r\n\r\n"
+        "item=book&quantity=2&ok\r\n"
+    )
+    parsed_csic = parse_raw_http_requests(csic_raw)
+    assert parsed_csic == [
+        "[METHOD] GET [URI] /shop/items?id=10 [BODY] ",
+        "[METHOD] POST [URI] /shop/checkout [BODY] item=book&quantity=2&ok",
+    ]
+
+    envelopes = {wrap_payload_in_http_context(f"payload_{i}", seed_salt="sqli") for i in range(80)}
+    assert any(e.startswith("[METHOD] GET ") for e in envelopes)
+    assert any(e.startswith("[METHOD] POST ") and '"client": "web-app"' in e for e in envelopes)
+    assert any(e.startswith("[METHOD] POST ") and "&submit=1" in e for e in envelopes)
+
+    def mock_enriched_dl(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        if url.endswith("payload_full.csv"):
+            rows = ["payload,length,attack_type,label"]
+            rows += [f"benign_param_{i},14,norm,norm" for i in range(60)]
+            rows += [f"1' OR {i}={i}--,12,sqli,anom" for i in range(40)]
+            return httpx.Response(200, text="\n".join(rows) + "\n")
+        if url.endswith("all.csv"):
+            rows = ["Payload,Label,text_label,ID"]
+            rows += [f"user=alice_{i}&lang=en,0,normal,{i}" for i in range(40)]
+            rows += [f"<svg onload=alert({i})>,1,XSS,{i}" for i in range(40)]
+            return httpx.Response(200, text="\n".join(rows) + "\n")
+        if "normalTrafficTraining" in url:
+            return httpx.Response(200, text=csic_raw)
+        if url.endswith("badqueries.txt"):
+            # First line collides with SQLi and must be filtered out; second is a clean probe
+            return httpx.Response(200, text="/?id=1 UNION SELECT username FROM users\n/.git/config\n/.env.local\n")
+        return httpx.Response(200, text="\n".join(f"sample_{url.split('/')[-1]}_{i}" for i in range(30)) + "\n")
+
+    assert len(ENRICHED_PUBLIC_URLS) >= 15
+    mock_client = httpx.Client(transport=httpx.MockTransport(mock_enriched_dl))
+    paths = build_enriched_waf_corpus(
+        data_dir=tmp_path / "data",
+        train_per_attack_class=20,
+        train_benign_count=30,
+        test_per_class=5,
+        seed=42,
+        client=mock_client,
+    )
+    train_loaded = load_jsonl_samples(paths["curated_train"])
+    test_loaded = load_jsonl_samples(paths["eval_test"])
+    soup_loaded = load_jsonl_samples(paths["soup_train"])
+    assert len(train_loaded) == len(soup_loaded) > 0
+    assert len(test_loaded) > 0
+
+    train_texts = {s.text.lower() for s in train_loaded}
+    test_texts = {s.text.lower() for s in test_loaded}
+    assert train_texts.isdisjoint(test_texts)
+
+    for s in train_loaded + test_loaded:
+        if s.label == "badqueries":
+            assert "union select" not in s.text.lower()
+
+    preferred = load_combined_samples(tmp_path / "data", fetch_missing=False)
+    assert len(preferred) == len(train_loaded)

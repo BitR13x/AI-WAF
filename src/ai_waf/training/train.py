@@ -19,6 +19,7 @@ from ai_waf.training.datasets import (
     canonicalize_sample_text,
     fetch_missing_datasets,
     load_attack_dir,
+    load_jsonl_samples,
     load_legacy_fwaf_dir,
 )
 from ai_waf.training.evaluate import (
@@ -97,13 +98,18 @@ def load_combined_samples(
     max_samples_per_class: int | None = None,
     seed: int = 42,
     input_format: InputFormat | None = None,
+    prefer_curated: bool = True,
 ) -> list[WAFSample]:
-    """Load fwaf-dataset and attack-datasets deterministically from data_dir."""
-    if fetch_missing:
-        fetch_missing_datasets(data_dir=data_dir)
-    samples: list[WAFSample] = []
-    samples.extend(load_legacy_fwaf_dir(data_dir / "fwaf-dataset"))
-    samples.extend(load_attack_dir(data_dir / "attack-datasets"))
+    """Load curated multi-source JSONL when present, else fwaf-dataset and attack-datasets."""
+    curated_path = data_dir / "curated_train.jsonl"
+    if prefer_curated and curated_path.is_file() and curated_path.stat().st_size > 0:
+        samples = load_jsonl_samples(curated_path)
+    else:
+        if fetch_missing:
+            fetch_missing_datasets(data_dir=data_dir)
+        samples = []
+        samples.extend(load_legacy_fwaf_dir(data_dir / "fwaf-dataset"))
+        samples.extend(load_attack_dir(data_dir / "attack-datasets"))
     if input_format is not None:
         samples = [
             WAFSample(
@@ -171,7 +177,7 @@ def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
     import torch
     from torch.optim import AdamW
     from torch.utils.data import DataLoader
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer, DataCollatorWithPadding
 
     torch.manual_seed(config.seed)
     device = select_device()
@@ -197,20 +203,21 @@ def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
     train_enc = tokenizer(
         [s.text for s in train_samples],
         truncation=True,
-        padding=True,
+        padding=False,
         max_length=config.max_length,
     )
     val_enc = tokenizer(
         [s.text for s in val_samples],
         truncation=True,
-        padding=True,
+        padding=False,
         max_length=config.max_length,
     )
 
+    collator = DataCollatorWithPadding(tokenizer=tokenizer)
     train_ds = _build_torch_dataset(train_enc, [label2id[s.label] for s in train_samples])
     val_ds = _build_torch_dataset(val_enc, [label2id[s.label] for s in val_samples])
-    train_loader = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True)
-    val_loader = DataLoader(val_ds, batch_size=config.batch_size)
+    train_loader = DataLoader(train_ds, batch_size=config.batch_size, shuffle=True, collate_fn=collator)
+    val_loader = DataLoader(val_ds, batch_size=config.batch_size * 2, collate_fn=collator)
 
     model = AutoModelForSequenceClassification.from_pretrained(
         config.base_model,
@@ -219,6 +226,7 @@ def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
         label2id=label2id,
     ).to(device)
     optimizer = AdamW(model.parameters(), lr=config.learning_rate)
+    use_bf16 = device == "cuda" and torch.cuda.is_bf16_supported()
 
     checkpoints: list[dict[str, Any]] = []
     history: list[dict[str, float]] = []
@@ -230,9 +238,10 @@ def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
         with torch.no_grad():
             for batch in val_loader:
                 moved = {k: v.to(device) for k, v in batch.items()}
-                outputs = target_model(**moved)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    outputs = target_model(**moved)
                 total_loss += float(outputs.loss.item())
-                batch_probs = torch.softmax(outputs.logits, dim=-1).cpu().numpy()
+                batch_probs = torch.softmax(outputs.logits.float(), dim=-1).cpu().numpy()
                 probs_chunks.append(batch_probs)
         avg_loss = total_loss / max(1, len(val_loader))
         return np.vstack(probs_chunks), avg_loss
@@ -248,8 +257,9 @@ def train_sequence_classifier(config: TrainingConfig) -> ModelManifest:
         for batch in train_loader:
             optimizer.zero_grad()
             moved = {k: v.to(device) for k, v in batch.items()}
-            outputs = model(**moved)
-            loss = outputs.loss
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                outputs = model(**moved)
+                loss = outputs.loss
             loss.backward()
             optimizer.step()
             total_train_loss += float(loss.item())

@@ -194,23 +194,25 @@ data:
   train: ./data/soup_train.jsonl
   format: alpaca
   val_split: 0.1
-  max_length: 512
+  max_length: 768
 training:
   epochs: 1
   lr: 2.0e-4
-  batch_size: 2
-  gradient_accumulation_steps: 8
+  batch_size: 8
+  gradient_accumulation_steps: 4
   gradient_checkpointing: true
   quantization: 4bit
   optimizer: adamw_torch
+  logging_steps: 25
+  save_steps: 150
   lora:
     r: 32
-    alpha: 16
+    alpha: 32
     target_modules: auto
-output: ./results/heretic-waf-soup
+output: ./results/heretic-waf-soup-v2
 \end{mintedbox}
 
-Díky kombinaci 4bitové NF4 kvantizace, gradientního checkpointingu a~adaptérů LoRA (\texttt{r = 32}, \texttt{alpha = 16}) lze čtyřmiliardový model efektivně ladit i~na~dostupných akcelerátorech GPU v~Google Colab. Následně modul \texttt{src/ai\_waf/training/soup.py} implementuje metodu \textbf{Greedy Model Soup} (\texttt{greedy\_soup} využívající \texttt{uniform\_soup}), která seřadí uložené kontrolní body z~jednotlivých epoch podle validační metriky \texttt{macro\_f1} a~postupně průměruje váhy pouze těch verzí, jejichž zahrnutí nezhorší validační skóre. Tím se snižuje rozptyl modelu a~zlepšuje jeho generalizace.
+Díky kombinaci 4bitové NF4 kvantizace, gradientního checkpointingu a~adaptérů LoRA (\texttt{r = 32}, \texttt{alpha = 32}) lze čtyřmiliardový model efektivně ladit i~na~dostupných akcelerátorech GPU v~Google Colab. Následně modul \texttt{src/ai\_waf/training/soup.py} implementuje metodu \textbf{Greedy Model Soup} (\texttt{greedy\_soup} využívající \texttt{uniform\_soup}), která seřadí uložené kontrolní body z~jednotlivých epoch či kroků podle validační metriky \texttt{macro\_f1} a~postupně průměruje váhy pouze těch verzí, jejichž zahrnutí nezhorší validační skóre. Tím se snižuje rozptyl modelu a~zlepšuje jeho generalizace.
 
 Posledním krokem před exportem modelu je kalibrace rozhodovacího prahu funkcí \texttt{calibrate\_threshold\_for\_fpr()} (\texttt{src/ai\_waf/training/evaluate.py}). Algoritmus prohledává kandidátní prahy jistoty v~intervalu $[0{,}50;\,0{,}99]$ a~volí nejnižší hodnotu maximalizující míru zachycení útoků ($\mathrm{TPR}$) při zachování přísné horní meze míry falešných poplachů na~legitimních požadavcích ($\mathrm{FPR} \le 0{,}01$, tedy nejvýše $1\,\%$).
 
@@ -289,29 +291,37 @@ Naměřené referenční výsledky úvodního benchmarku modelu \texttt{distilbe
     \end{tabular}
 \end{table}
 
-Vysoké hodnoty metrik v~tabulce~\ref{tab:distilbert-results} ($\mathrm{F1}_{\mathrm{w}} = 0{,}9940$ pro URL a~$0{,}9834$ pro datová zatížení) potvrzují, že sekvenční modely typu Transformer dokážou velmi přesně oddělovat legitimní dotazy od škodlivých payloadů. Nová modulární pipeline tento základ rozšířila sjednocením metody, URI a~těla do jednoho kanonického vstupu a~byla experimentálně ověřena v~prostředí Google Colab na~akcelerátoru NVIDIA L4 ($23\,\mathrm{GB}$ VRAM), přičemž naměřené výsledky obou trénovaných variant shrnuje tabulka~\ref{tab:colab-l4-results}.
+Vysoké hodnoty metrik v~tabulce~\ref{tab:distilbert-results} ($\mathrm{F1}_{\mathrm{w}} = 0{,}9940$ pro URL a~$0{,}9834$ pro datová zatížení) potvrzují, že sekvenční modely typu Transformer dokážou velmi přesně oddělovat legitimní dotazy od škodlivých payloadů. Pro eliminaci třídní nevyváženosti a~falešných poplachů na~strukturovaných tělech požadavků byl příkazem \texttt{ai-waf build-dataset} sestaven rozšířený vícezdrojový korpus čítající $16\,200$ deduplikovaných trénovacích požadavků a~$1\,050$ striktně oddělených testovacích požadavků ($150$ vzorků v~každé ze sedmi tříd) kombinující repozitáře \texttt{fwaf-dataset}, \texttt{HttpParamsDataset}, Hugging Face \texttt{shengqin/web-attacks}, \texttt{CSIC 2010}, \texttt{SecLists} a~\texttt{PayloadsAllTheThings} napříč metodami \texttt{GET}, \texttt{POST}, \texttt{PUT}, \texttt{PATCH} a~\texttt{DELETE} (včetně těl ve formátech JSON, GraphQL a~\texttt{x-www-form-urlencoded}). Naměřené výsledky trénování v~Google Colab na~akcelerátoru NVIDIA L4 ($23{,}7\,\mathrm{GB}$ VRAM) shrnuje tabulka~\ref{tab:colab-l4-results}.
 
 \begin{table}[htbp]
     \centering
-    \caption{Výsledky trénování sjednocených sedmitřídních modelů na~GPU NVIDIA L4 v~Google Colab}
+    \caption{Porovnání sjednocených sedmitřídních modelů trénovaných na~GPU NVIDIA L4 nad rozšířeným korpusem ($16\,200$ trénovacích a~$1\,050$ nezávislých testovacích požadavků)}
     \label{tab:colab-l4-results}
     \begin{tabular}{lcccc}
         \hline
-        Model a~režim exportu & $\mathrm{Accuracy}$ / přesnost tokenů & $\mathrm{TPR}_{\mathrm{attack}}$ & $\mathrm{FPR}$ & $\mathrm{F1}_{\mathrm{macro}}$ / \texttt{val\_loss} \\
+        Model a~vyhodnocená sada & $\mathrm{Accuracy}$ & $\mathrm{TPR}_{\mathrm{attack}}$ & $\mathrm{FPR}$ & $\mathrm{F1}_{\mathrm{macro}}$ \\
         \hline
-        \texttt{Qwen3-4B-Heretic} (\texttt{soup-cli} QLoRA 4bit) & $0{,}9919$ (tokeny) & -- & -- & \texttt{val\_loss} $= 0{,}0267$ \\
-        \texttt{DistilBERT} (\texttt{greedy\_soup} + ONNX INT8) & $0{,}9701$ & $0{,}9934$ & $0{,}0060$ & $0{,}9075$ \\
+        \texttt{Qwen3-4B-Heretic} (\texttt{soup-cli} + LoRA Soup, test) & $0{,}9724$ & $0{,}9933$ & $0{,}0267$ & $0{,}9723$ \\
+        \texttt{DistilBERT} (\texttt{greedy\_soup} + ONNX INT8, validace) & $0{,}9840$ & $0{,}9828$ & $0{,}0067$ & $0{,}9835$ \\
+        \texttt{DistilBERT} (\texttt{greedy\_soup} + ONNX INT8, test) & $0{,}9790$ & $0{,}9844$ & $0{,}0133$ & $0{,}9790$ \\
         \hline
     \end{tabular}
 \end{table}
 
-Čtyřmiliardový model \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} jemně laděný nástrojem \texttt{soup-cli} snížil během trénování ztrátovou funkci z~$1{,}7233$ na~$0{,}0224$ (validační ztráta $0{,}0267$, přesnost generovaných tokenů $99{,}19\,\%$) při špičkovém využití pouze $4{,}3\,\mathrm{GB}$ paměti VRAM. Kompaktní sedmitřídní klasifikátor (\texttt{goodqueries}, \texttt{badqueries}, \texttt{cmdi}, \texttt{lfi}, \texttt{sqli}, \texttt{ssrf}, \texttt{xss}) sloučený metodou \texttt{greedy\_soup} a~kvantizovaný do formátu ONNX INT8 (\texttt{model.quant.onnx}, $65\,\mathrm{MB}$) dosáhl na~validační sadě $1\,104$ požadavků záchytu $99{,}34\,\%$ všech útoků ($603$ z~$604$) při míře falešných poplachů pouhých $0{,}60\,\%$ a~lokální latenci inference na~CPU $9{,}3$--$12{,}6\,\mathrm{ms}$. Detailní rozložení predikcí v~matici záměn a~závislost $\mathrm{TPR}$/$\mathrm{FPR}$ na~rozhodovacím prahu znázorňují obrázky~\ref{fig:colab-confusion} a~\ref{fig:colab-fpr-tpr}.
+Čtyřmiliardový model \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} jemně laděný nástrojem \texttt{soup-cli} (4bitová kvantizace NF4, LoRA \texttt{r = 32}, \texttt{alpha = 32}) snížil během trénování ztrátovou funkci z~$0{,}8900$ na~$0{,}0052$ (validační ztráta $0{,}00522$, přesnost generovaných tokenů $99{,}87\,\%$) při špičkovém využití $10{,}0\,\mathrm{GB}$ paměti VRAM; po zprůměrování vah uložených LoRA kontrolních bodů dosáhl na~nezávislé testovací sadě $1\,050$ požadavků záchytu $99{,}33\,\%$ útoků ($\mathrm{F1}_{\mathrm{macro}} = 0{,}9723$) a~bezchybně odlišil legitimní dotazy GraphQL i~přirozený anglický text obsahující SQL klíčová slova od skutečných injekcí. Kompaktní sedmitřídní klasifikátor (\texttt{goodqueries}, \texttt{badqueries}, \texttt{cmdi}, \texttt{lfi}, \texttt{sqli}, \texttt{ssrf}, \texttt{xss}) trénovaný se smíšenou přesností \texttt{bfloat16}, sloučený metodou \texttt{greedy\_soup}, zkalibrovaný na~práh jistoty $0{,}64$ a~kvantizovaný do formátu ONNX INT8 (\texttt{model.quant.onnx}, $65\,\mathrm{MB}$) zvýšil oproti prvotní nevyvážené sadě makro-průměr $\mathrm{F1}_{\mathrm{macro}}$ z~$0{,}9075$ na~$0{,}9835$ na~validační sadě ($0{,}9790$ na~nezávislé testovací sadě, přičemž u~třídy \texttt{xss} vzrostlo skóre $\mathrm{F1}$ z~$0{,}7188$ na~$0{,}9701$ a~u~třídy \texttt{ssrf} na~$1{,}0000$) při lokální latenci inference na~CPU $10{,}6$--$19{,}6\,\mathrm{ms}$ (medián $15{,}9\,\mathrm{ms}$). Matice záměn obou modelů a~kalibrační křivka prahu jistoty jsou uvedeny na~obrázcích~\ref{fig:colab-confusion}, \ref{fig:heretic-confusion} a~\ref{fig:colab-fpr-tpr}.
 
 \begin{figure}[htbp]
     \centering
     \includegraphics[width=0.85\linewidth]{img/confusion_matrix.png}
-    \caption{Matice záměn sedmitřídního klasifikátoru (Greedy Model Soup + ONNX INT8) na~validační sadě}
+    \caption{Matice záměn sedmitřídního klasifikátoru DistilBERT (Greedy Model Soup + ONNX INT8) nad vícezdrojovým korpusem}
     \label{fig:colab-confusion}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\linewidth]{img/heretic_confusion_matrix.png}
+    \caption{Matice záměn modelu \texttt{Qwen3-4B-Heretic} (\texttt{soup-cli} QLoRA + LoRA Soup) na~nezávislé testovací sadě ($1\,050$ požadavků)}
+    \label{fig:heretic-confusion}
 \end{figure}
 
 \begin{figure}[htbp]

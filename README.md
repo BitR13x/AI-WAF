@@ -154,19 +154,16 @@ location = /_ai_waf_inspect {
 
 AI-WAF includes a complete training and evaluation pipeline in `src/ai_waf/training/` and [notebooks/colab_heretic_soup_pipeline.ipynb](notebooks/colab_heretic_soup_pipeline.ipynb) built around `heretic-org/Qwen3-4B-Instruct-2507-heretic` and [`soup-cli`](config/soup.yaml).
 
-1. **Fetch public datasets** (FWAF, PayloadsAllTheThings `sqli`/`xss`/`lfi`/`cmdi`, local `ssrf.data`):
+1. **Download and build the enriched multi-source HTTP dataset** (`16,200` training requests + `1,050` strictly held-out benchmark requests combining `fwaf-dataset`, `HttpParamsDataset`, Hugging Face `shengqin/web-attacks`, `CSIC 2010` `GET`/`POST` HTTP traffic, `SecLists`, and `PayloadsAllTheThings` across `GET`, `POST`, `PUT`, `PATCH`, and `DELETE` JSON/GraphQL/form envelopes):
    ```bash
-   ai-waf fetch-datasets --data-dir data
+   ai-waf build-dataset --data-dir data
    ```
-2. **Generate balanced Alpaca JSONL** for `soup-cli`:
+   *(For lightweight base-only downloads, `ai-waf fetch-datasets` and `ai-waf prepare-soup-data` remain available.)*
+2. **Train with `soup-cli` on Colab GPU** (or locally with `pip install -e ".[train]"`):
    ```bash
-   ai-waf prepare-soup-data --data-dir data --output data/soup_train.jsonl --max-per-class 2500
+   soup train --config config/soup.yaml --yes
    ```
-3. **Train with `soup-cli` on Colab GPU** (or locally with `pip install -e ".[train]"`):
-   ```bash
-   soup train --config config/soup.yaml
-   ```
-4. **Serve & calibrate threshold** (see [notebooks/colab_heretic_soup_pipeline.ipynb](notebooks/colab_heretic_soup_pipeline.ipynb)):
+3. **Serve & calibrate threshold** (see [notebooks/colab_heretic_soup_pipeline.ipynb](notebooks/colab_heretic_soup_pipeline.ipynb)):
    - Synthesize adversarial evasion payloads via `HERETIC_GENERATION_PROMPTS`.
    - Merge checkpoints via `greedy_soup` and calibrate the FPR-constrained decision threshold (`calibrate_threshold_for_fpr`).
    - Serve the fine-tuned adapter via `soup serve --model ./results/heretic-waf-soup --port 8000` and point `AI_WAF_MODEL_DIR` at the exported `soup_server` bundle (or export a CPU-only DistilBERT ONNX INT8 bundle).

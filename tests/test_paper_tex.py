@@ -102,12 +102,14 @@ def test_paper_tex_preserves_citations_and_images():
         "img/PhishingPerformence.png",
         "img/AIArchitectureWAF.png",
         "img/confusion_matrix.png",
+        "img/heretic_confusion_matrix.png",
         "img/fpr_tpr_threshold_curve.png",
     ):
         assert img_path in tex
 
     for generated_plot in (
         "img/confusion_matrix.png",
+        "img/heretic_confusion_matrix.png",
         "img/fpr_tpr_threshold_curve.png",
         "img/training_history.png",
         "img/confidence_histogram.png",
