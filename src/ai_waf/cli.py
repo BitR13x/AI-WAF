@@ -168,6 +168,41 @@ def fetch_datasets(
         typer.echo(f"{key}: {dest} ({line_count} lines)")
 
 
+@app.command("build-dataset")
+def build_dataset(
+    data_dir: Path = typer.Option(Path("data"), "--data-dir", help="Dataset root directory."),
+    train_per_attack: int = typer.Option(
+        2200,
+        "--train-per-attack",
+        help="Training samples per attack class.",
+    ),
+    train_benign: int = typer.Option(
+        3000,
+        "--train-benign",
+        help="Training samples for benign traffic (goodqueries).",
+    ),
+    test_per_class: int = typer.Option(
+        150,
+        "--test-per-class",
+        help="Strictly held-out test samples per class.",
+    ),
+    seed: int = typer.Option(42, "--seed", help="Random seed."),
+) -> None:
+    """Download multi-source WAF corpora and build balanced multi-method train/test JSONL files."""
+    from ai_waf.training.corpus_builder import build_enriched_waf_corpus
+
+    paths = build_enriched_waf_corpus(
+        data_dir=data_dir,
+        train_per_attack_class=train_per_attack,
+        train_benign_count=train_benign,
+        test_per_class=test_per_class,
+        seed=seed,
+    )
+    for name, path in paths.items():
+        count = sum(1 for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip())
+        typer.echo(f"{name}: {count} records -> {path}")
+
+
 @app.command("prepare-soup-data")
 def prepare_soup_data(
     data_dir: Path = typer.Option(Path("data"), "--data-dir", help="Dataset root directory."),
