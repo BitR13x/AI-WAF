@@ -185,7 +185,7 @@ V~úvodní vývojové fázi systému AI-WAF byl pro klasifikaci HTTP požadavků
 
 Pro zachycení složitých obfuskací a~sémantiky moderních útoků využívá hlavní větev trénování nástroj \textbf{Soup (\texttt{soup-cli})} a~předem abliterovaný otevřený jazykový model \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} stahovaný přímo z~Hugging Face Hubu. Volba tzv.~Heretic varianty bez nutnosti provádět výpočetně náročnou abliteraci od nuly má pro defenzivní bezpečnost zásadní přínos: standardní modely omezené bezpečnostním zarovnáním (RLHF) často odmítají zpracovávat či generovat řetězce obsahující SQLi, XSS nebo příkazy shellu. Předem abliterovaný model spolehlivě klasifikuje útočné vstupy a~současně umožňuje pomocí definovaných šablon \texttt{HERETIC\_GENERATION\_PROMPTS} syntetizovat realistické obfuskace útoků pro rozšiřování trénovacích dat.
 
-Konfigurace jemného ladění v~souboru \texttt{config/soup.yaml} je před spuštěním příkazu \texttt{soup train --config config/soup.yaml} striktně validována funkcí \texttt{validate\_soup\_config()}:
+Konfigurace jemného ladění v~souboru \texttt{config/soup.yaml} je před spuštěním příkazu \texttt{soup train --config config/soup.yaml --yes} striktně validována funkcí \texttt{validate\_soup\_config()}:
 
 \begin{mintedbox}{yaml}
 base: heretic-org/Qwen3-4B-Instruct-2507-heretic
@@ -196,19 +196,21 @@ data:
   val_split: 0.1
   max_length: 512
 training:
-  epochs: 3
-  lr: 2.0e-5
-  batch_size: auto
+  epochs: 1
+  lr: 2.0e-4
+  batch_size: 2
+  gradient_accumulation_steps: 8
+  gradient_checkpointing: true
+  quantization: 4bit
   optimizer: adamw_torch
-lora:
-  r: 64
-  alpha: 16
-  target_modules: all-linear
-quantization: 4bit
+  lora:
+    r: 32
+    alpha: 16
+    target_modules: auto
 output: ./results/heretic-waf-soup
 \end{mintedbox}
 
-Díky kombinaci 4bitové NF4 kvantizace a~adaptérů LoRA (\texttt{r = 64}, \texttt{alpha = 16} na~všech lineárních vrstvách) lze čtyřmiliardový model efektivně ladit i~na~dostupných akcelerátorech GPU v~Google Colab. Následně modul \texttt{src/ai\_waf/training/soup.py} implementuje metodu \textbf{Greedy Model Soup} (\texttt{greedy\_soup} využívající \texttt{uniform\_soup}), která seřadí uložené kontrolní body z~jednotlivých epoch podle validační metriky \texttt{macro\_f1} a~postupně průměruje váhy pouze těch verzí, jejichž zahrnutí nezhorší validační skóre. Tím se snižuje rozptyl modelu a~zlepšuje jeho generalizace.
+Díky kombinaci 4bitové NF4 kvantizace, gradientního checkpointingu a~adaptérů LoRA (\texttt{r = 32}, \texttt{alpha = 16}) lze čtyřmiliardový model efektivně ladit i~na~dostupných akcelerátorech GPU v~Google Colab. Následně modul \texttt{src/ai\_waf/training/soup.py} implementuje metodu \textbf{Greedy Model Soup} (\texttt{greedy\_soup} využívající \texttt{uniform\_soup}), která seřadí uložené kontrolní body z~jednotlivých epoch podle validační metriky \texttt{macro\_f1} a~postupně průměruje váhy pouze těch verzí, jejichž zahrnutí nezhorší validační skóre. Tím se snižuje rozptyl modelu a~zlepšuje jeho generalizace.
 
 Posledním krokem před exportem modelu je kalibrace rozhodovacího prahu funkcí \texttt{calibrate\_threshold\_for\_fpr()} (\texttt{src/ai\_waf/training/evaluate.py}). Algoritmus prohledává kandidátní prahy jistoty v~intervalu $[0{,}50;\,0{,}99]$ a~volí nejnižší hodnotu maximalizující míru zachycení útoků ($\mathrm{TPR}$) při zachování přísné horní meze míry falešných poplachů na~legitimních požadavcích ($\mathrm{FPR} \le 0{,}01$, tedy nejvýše $1\,\%$).
 
