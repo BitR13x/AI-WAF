@@ -330,11 +330,14 @@ def export_soup_alpaca_jsonl(
     instruction: str = DEFAULT_SOUP_INSTRUCTION,
     shuffle: bool = True,
     input_format: InputFormat = "unified",
+    max_input_chars: int = 600,
 ) -> Path:
     """Export WAFSample records to Alpaca-formatted JSONL compatible with soup-cli and SoupServerBackend."""
+    if max_input_chars <= 0:
+        raise ValueError(f"max_input_chars must be positive, got {max_input_chars}")
     canonicalized = [
         WAFSample(
-            text=canonicalize_sample_text(sample.text, input_format=input_format),
+            text=canonicalize_sample_text(sample.text, input_format=input_format)[:max_input_chars],
             label=sample.label,
             source=sample.source,
         )

@@ -40,7 +40,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def test_soup_yaml_schema_and_alpaca_export_and_dataset_fetcher(tmp_path: Path):
     cfg = validate_soup_config(REPO_ROOT / "config" / "soup.yaml")
     assert "heretic" in cfg["base"].lower()
-    assert cfg["task"] == "sft" and cfg["data"]["format"] == "alpaca" and cfg["quantization"] == "4bit"
+    assert (
+        cfg["task"] == "sft"
+        and cfg["data"]["format"] == "alpaca"
+        and cfg["training"]["quantization"] == "4bit"
+        and "lora" in cfg["training"]
+    )
 
     def mock_dl(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="/index.html\n/login?user=admin\n")

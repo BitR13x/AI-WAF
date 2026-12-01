@@ -10,7 +10,18 @@ import numpy as np
 import yaml
 
 ALLOWED_SOUP_KEYS: frozenset[str] = frozenset(
-    {"base", "task", "backend", "data", "training", "lora", "quantization", "output"}
+    {
+        "base",
+        "task",
+        "modality",
+        "backend",
+        "data",
+        "training",
+        "output",
+        "experiment_name",
+        "eval",
+        "advise",
+    }
 )
 REQUIRED_SOUP_KEYS: frozenset[str] = frozenset({"base", "task", "data", "output"})
 
