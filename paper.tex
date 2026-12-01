@@ -289,7 +289,37 @@ Naměřené referenční výsledky úvodního benchmarku modelu \texttt{distilbe
     \end{tabular}
 \end{table}
 
-Vysoké hodnoty metrik v~tabulce~\ref{tab:distilbert-results} ($\mathrm{F1}_{\mathrm{w}} = 0{,}9940$ pro URL a~$0{,}9834$ pro datová zatížení) potvrzují, že sekvenční modely typu Transformer dokážou velmi přesně oddělovat legitimní dotazy od škodlivých payloadů. Nová modulární pipeline tento základ dále rozšiřuje sjednocením metody, URI a~těla do jednoho vstupu, jemným laděním většího modelu \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} v~\texttt{soup-cli}, průměrováním vah metodou \texttt{greedy\_soup} a~kalibrací prahu proti falešným poplachům.
+Vysoké hodnoty metrik v~tabulce~\ref{tab:distilbert-results} ($\mathrm{F1}_{\mathrm{w}} = 0{,}9940$ pro URL a~$0{,}9834$ pro datová zatížení) potvrzují, že sekvenční modely typu Transformer dokážou velmi přesně oddělovat legitimní dotazy od škodlivých payloadů. Nová modulární pipeline tento základ rozšířila sjednocením metody, URI a~těla do jednoho kanonického vstupu a~byla experimentálně ověřena v~prostředí Google Colab na~akcelerátoru NVIDIA L4 ($23\,\mathrm{GB}$ VRAM), přičemž naměřené výsledky obou trénovaných variant shrnuje tabulka~\ref{tab:colab-l4-results}.
+
+\begin{table}[htbp]
+    \centering
+    \caption{Výsledky trénování sjednocených sedmitřídních modelů na~GPU NVIDIA L4 v~Google Colab}
+    \label{tab:colab-l4-results}
+    \begin{tabular}{lcccc}
+        \hline
+        Model a~režim exportu & $\mathrm{Accuracy}$ / přesnost tokenů & $\mathrm{TPR}_{\mathrm{attack}}$ & $\mathrm{FPR}$ & $\mathrm{F1}_{\mathrm{macro}}$ / \texttt{val\_loss} \\
+        \hline
+        \texttt{Qwen3-4B-Heretic} (\texttt{soup-cli} QLoRA 4bit) & $0{,}9919$ (tokeny) & -- & -- & \texttt{val\_loss} $= 0{,}0267$ \\
+        \texttt{DistilBERT} (\texttt{greedy\_soup} + ONNX INT8) & $0{,}9701$ & $0{,}9934$ & $0{,}0060$ & $0{,}9075$ \\
+        \hline
+    \end{tabular}
+\end{table}
+
+Čtyřmiliardový model \texttt{heretic-org/Qwen3-4B-Instruct-2507-heretic} jemně laděný nástrojem \texttt{soup-cli} snížil během trénování ztrátovou funkci z~$1{,}7233$ na~$0{,}0224$ (validační ztráta $0{,}0267$, přesnost generovaných tokenů $99{,}19\,\%$) při špičkovém využití pouze $4{,}3\,\mathrm{GB}$ paměti VRAM. Kompaktní sedmitřídní klasifikátor (\texttt{goodqueries}, \texttt{badqueries}, \texttt{cmdi}, \texttt{lfi}, \texttt{sqli}, \texttt{ssrf}, \texttt{xss}) sloučený metodou \texttt{greedy\_soup} a~kvantizovaný do formátu ONNX INT8 (\texttt{model.quant.onnx}, $65\,\mathrm{MB}$) dosáhl na~validační sadě $1\,104$ požadavků záchytu $99{,}34\,\%$ všech útoků ($603$ z~$604$) při míře falešných poplachů pouhých $0{,}60\,\%$ a~lokální latenci inference na~CPU $9{,}3$--$12{,}6\,\mathrm{ms}$. Detailní rozložení predikcí v~matici záměn a~závislost $\mathrm{TPR}$/$\mathrm{FPR}$ na~rozhodovacím prahu znázorňují obrázky~\ref{fig:colab-confusion} a~\ref{fig:colab-fpr-tpr}.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\linewidth]{img/confusion_matrix.png}
+    \caption{Matice záměn sedmitřídního klasifikátoru (Greedy Model Soup + ONNX INT8) na~validační sadě}
+    \label{fig:colab-confusion}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=0.85\linewidth]{img/fpr_tpr_threshold_curve.png}
+    \caption{Kalibrační křivka závislosti záchytu útoků ($\mathrm{TPR}$) a~falešných poplachů ($\mathrm{FPR}$) na~prahu jistoty}
+    \label{fig:colab-fpr-tpr}
+\end{figure}
 
 \subsection{Inženýrské kompromisy mezi latencí v~reálném čase a~falešnými poplachy}
 

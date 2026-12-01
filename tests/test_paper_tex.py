@@ -101,8 +101,19 @@ def test_paper_tex_preserves_citations_and_images():
         "img/staticAnaOut.png",
         "img/PhishingPerformence.png",
         "img/AIArchitectureWAF.png",
+        "img/confusion_matrix.png",
+        "img/fpr_tpr_threshold_curve.png",
     ):
         assert img_path in tex
+
+    for generated_plot in (
+        "img/confusion_matrix.png",
+        "img/fpr_tpr_threshold_curve.png",
+        "img/training_history.png",
+        "img/confidence_histogram.png",
+        "img/class_distribution.png",
+    ):
+        assert (REPO_ROOT / generated_plot).is_file(), f"Missing plot asset: {generated_plot}"
 
     assert r"\url{https://github.com/bitr13x/quechall}" in tex
     assert r"\url{https://github.com/BitR13x/AI-WAF}" in tex
