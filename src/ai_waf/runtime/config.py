@@ -36,6 +36,11 @@ _ENV_FIELD_SPECS: dict[str, tuple[str, str]] = {
     "AI_WAF_LISTEN_PORT": ("listen_port", "int"),
     "AI_WAF_TLS_CERTFILE": ("tls_certfile", "opt_str"),
     "AI_WAF_TLS_KEYFILE": ("tls_keyfile", "opt_str"),
+    "AI_WAF_LOG_LEVEL": ("log_level", "str"),
+    "AI_WAF_LOG_FORMAT": ("log_format", "str"),
+    "AI_WAF_LOG_FILE": ("log_file", "opt_str"),
+    "AI_WAF_LOG_MAX_BYTES": ("log_max_bytes", "int"),
+    "AI_WAF_LOG_BACKUP_COUNT": ("log_backup_count", "int"),
 }
 
 
@@ -74,6 +79,11 @@ class WAFConfig(BaseModel):
     listen_port: int = 9999
     tls_certfile: Path | None = None
     tls_keyfile: Path | None = None
+    log_level: str = "INFO"
+    log_format: str = "text"
+    log_file: Path | None = None
+    log_max_bytes: int = 10 * 1024 * 1024
+    log_backup_count: int = 5
 
     @field_validator("model_dir", "tls_certfile", "tls_keyfile", mode="before")
     @classmethod

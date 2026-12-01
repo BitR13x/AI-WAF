@@ -21,3 +21,8 @@ listen_host: "0.0.0.0"
 listen_port: 9999
 tls_certfile: null
 tls_keyfile: null
+log_level: "INFO"
+log_format: "text"
+log_file: null
+log_max_bytes: 10485760
+log_backup_count: 5
