@@ -25,6 +25,7 @@ from ai_waf.inspectors.ip_reputation import IPReputationInspector
 from ai_waf.inspectors.response_leak import ResponseLeakInspector
 from ai_waf.inspectors.signatures import SignatureInspector
 from ai_waf.runtime.config import WAFConfig
+from ai_waf.runtime.logging_config import reset_request_id, set_request_id
 from ai_waf.runtime.telemetry import (
     StructuredAuditLogger,
     WAFMetrics,
@@ -360,9 +361,75 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # For Ollama/soup_server backends: pin the model into memory at startup
+        # with keep_alive=-1 (no idle timeout), release it with keep_alive=0 on shutdown.
+        # For other backends (ONNX, safetensors): fire one warmup inference.
+        ai_inspectors = [
+            insp for insp in active_pipeline.request_inspectors
+            if insp.name == "ai_classifier"
+        ]
+        ollama_pin_url: str | None = None
+        ollama_model: str | None = None
+
+        if ai_inspectors:
+            from ai_waf.inspectors.ai_classifier import SoupServerBackend
+            inspector = ai_inspectors[0]
+            backend = getattr(inspector, "backend", None)
+
+            if isinstance(backend, SoupServerBackend) and inspector.manifest.endpoint_url:
+                # Derive Ollama base URL from the completions endpoint
+                # e.g. http://localhost:11434/v1/chat/completions → http://localhost:11434
+                ollama_base = inspector.manifest.endpoint_url.split("/v1/")[0]
+                ollama_pin_url = f"{ollama_base}/api/generate"
+                ollama_model = inspector.manifest.base_model
+                logger.info("AI-WAF: pinning model '%s' into Ollama memory (keep_alive=-1)...", ollama_model)
+                try:
+                    async with httpx.AsyncClient(timeout=60.0) as _c:
+                        await _c.post(ollama_pin_url, json={
+                            "model": ollama_model,
+                            "prompt": "",
+                            "keep_alive": -1,
+                        })
+                    logger.info("AI-WAF: model pinned — stays loaded until WAF stops.")
+                except Exception as exc:
+                    logger.warning("AI-WAF: could not pin model (will cold-load on first request): %s", exc)
+                    ollama_pin_url = None  # don't attempt unload if pin failed
+            else:
+                # Non-Ollama backend: single warmup inference to JIT-load weights
+                import asyncio, uuid
+                from ai_waf.core.context import RequestContext as _RC
+                warmup_ctx = _RC(
+                    request_id=str(uuid.uuid4()),
+                    client_ip="127.0.0.1", method="GET",
+                    raw_path="/", normalized_path="/",
+                    headers={"user-agent": "warmup"},
+                    raw_body=b"", normalized_body="", is_binary_body=False,
+                )
+                logger.info("AI-WAF: warming up AI classifier...")
+                try:
+                    await asyncio.get_event_loop().run_in_executor(
+                        None, inspector.inspect_request, warmup_ctx
+                    )
+                    logger.info("AI-WAF: AI classifier warmup complete.")
+                except Exception as exc:
+                    logger.warning("AI-WAF: warmup failed (will retry on first request): %s", exc)
+
         try:
             yield
         finally:
+            # Release the model from Ollama so it doesn't consume RAM after WAF exits
+            if ollama_pin_url and ollama_model:
+                logger.info("AI-WAF: releasing model '%s' from Ollama (keep_alive=0)...", ollama_model)
+                try:
+                    async with httpx.AsyncClient(timeout=5.0) as _c:
+                        await _c.post(ollama_pin_url, json={
+                            "model": ollama_model,
+                            "prompt": "",
+                            "keep_alive": 0,
+                        })
+                    logger.info("AI-WAF: model unloaded.")
+                except Exception as exc:
+                    logger.warning("AI-WAF: could not unload model from Ollama: %s", exc)
             if owns_client:
                 await active_client.aclose()
 
@@ -438,26 +505,30 @@ def create_app(
             client_ip=_extract_client_ip(request, trust_proxy_headers=True),
             request_id=request.headers.get("x-request-id"),
         )
-        started = time.perf_counter()
-        decision, trace = active_pipeline.evaluate_request(ctx)
-        elapsed_s = time.perf_counter() - started
-        active_metrics.record(ctx.method, decision, trace=trace, total_latency_s=elapsed_s)
-        active_audit.log_decision(ctx, decision, trace=trace, target="forward_auth")
+        token = set_request_id(ctx.request_id)
+        try:
+            started = time.perf_counter()
+            decision, trace = active_pipeline.evaluate_request(ctx)
+            elapsed_s = time.perf_counter() - started
+            active_metrics.record(ctx.method, decision, trace=trace, total_latency_s=elapsed_s)
+            active_audit.log_decision(ctx, decision, trace=trace, target="forward_auth")
 
-        if not decision.allowed:
-            return _build_block_response(request, config, ctx, decision, active_audit)
+            if not decision.allowed:
+                return _build_block_response(request, config, ctx, decision, active_audit)
 
-        headers = {"X-Request-ID": ctx.request_id}
-        if decision.action == "log_only":
-            logged_rule = _first_logged_rule_id(decision, trace)
-            if logged_rule:
-                headers["X-WAF-Logged-Rule-ID"] = logged_rule
+            headers = {"X-Request-ID": ctx.request_id}
+            if decision.action == "log_only":
+                logged_rule = _first_logged_rule_id(decision, trace)
+                if logged_rule:
+                    headers["X-WAF-Logged-Rule-ID"] = logged_rule
 
-        return JSONResponse(
-            status_code=200,
-            content={"allowed": True, "action": decision.action},
-            headers=headers,
-        )
+            return JSONResponse(
+                status_code=200,
+                content={"allowed": True, "action": decision.action},
+                headers=headers,
+            )
+        finally:
+            reset_request_id(token)
 
     if config.enable_forward_auth:
         app.add_api_route("/inspect", inspect_forward_auth, methods=_PROXY_METHODS)
@@ -478,179 +549,179 @@ def create_app(
             client_ip=client_ip,
             request_id=request.headers.get("x-request-id"),
         )
-
-        t_req = time.perf_counter()
-        req_decision, req_trace = active_pipeline.evaluate_request(ctx)
-        req_elapsed_s = time.perf_counter() - t_req
-        active_audit.log_decision(ctx, req_decision, trace=req_trace, target="request")
-
-        if not req_decision.allowed:
-            active_metrics.record(
-                ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
-            )
-            return _build_block_response(request, config, ctx, req_decision, active_audit)
-
-        upstream_target = f"{config.upstream_url.rstrip('/')}{raw_path}"
-        forward_headers = httpx.Headers(
-            [
-                (k_str, v_bytes.decode("latin-1"))
-                for k_bytes, v_bytes in request.headers.raw
-                if (k_str := k_bytes.decode("latin-1")).lower() not in _REQUEST_HOP_HEADERS
-            ]
-        )
-        forward_headers["X-Request-ID"] = ctx.request_id
-        peer_ip = request.client.host if (request.client and request.client.host) else "127.0.0.1"
-        if config.trust_proxy_headers:
-            existing_xff = forward_headers.get("x-forwarded-for")
-            if existing_xff:
-                if existing_xff.split(",")[-1].strip() != peer_ip:
-                    forward_headers["X-Forwarded-For"] = f"{existing_xff}, {peer_ip}"
-            else:
-                forward_headers["X-Forwarded-For"] = peer_ip
-        else:
-            forward_headers["X-Forwarded-For"] = client_ip
-            if "x-real-ip" in forward_headers:
-                del forward_headers["x-real-ip"]
-
-        upstream_resp: httpx.Response | None = None
-        hand_off_stream = False
-        resp_bytes: bytes | None = None
-        resp_status = 502
-        resp_headers_dict: dict[str, str] = {}
-        resp_header_items: list[tuple[str, str]] = []
+        token = set_request_id(ctx.request_id)
         try:
-            body_arg = (
-                raw_body
-                if (raw_body or request.method.upper() not in {"GET", "HEAD"})
-                else None
-            )
-            upstream_req = active_client.build_request(
-                method=request.method,
-                url=upstream_target,
-                headers=forward_headers,
-                content=body_arg,
-            )
-            upstream_resp = await active_client.send(upstream_req, stream=True)
-            resp_status = upstream_resp.status_code
-            resp_headers_dict = dict(upstream_resp.headers)
-            resp_header_items = list(upstream_resp.headers.multi_items())
+            t_req = time.perf_counter()
+            req_decision, req_trace = active_pipeline.evaluate_request(ctx)
+            req_elapsed_s = time.perf_counter() - t_req
+            active_audit.log_decision(ctx, req_decision, trace=req_trace, target="request")
 
-            if not _is_text_like_response(resp_headers_dict):
-                resp_ctx = ResponseContext(
-                    request_id=ctx.request_id,
-                    status_code=resp_status,
-                    headers=resp_headers_dict,
-                    body_text="",
+            if not req_decision.allowed:
+                active_metrics.record(
+                    ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
                 )
-                t_resp = time.perf_counter()
-                resp_decision, resp_trace = active_pipeline.evaluate_response(resp_ctx)
-                resp_elapsed_s = time.perf_counter() - t_resp
-                combined_trace = [*req_trace, *resp_trace]
-                final_decision = (
-                    resp_decision
-                    if (not resp_decision.allowed or req_decision.action == "allow")
-                    else req_decision
+                return _build_block_response(request, config, ctx, req_decision, active_audit)
+
+            upstream_target = f"{config.upstream_url.rstrip('/')}{raw_path}"
+            forward_headers = httpx.Headers(
+                [
+                    (k_str, v_bytes.decode("latin-1"))
+                    for k_bytes, v_bytes in request.headers.raw
+                    if (k_str := k_bytes.decode("latin-1")).lower() not in _REQUEST_HOP_HEADERS
+                ]
+            )
+            forward_headers["X-Request-ID"] = ctx.request_id
+            peer_ip = request.client.host if (request.client and request.client.host) else "127.0.0.1"
+            if config.trust_proxy_headers:
+                existing_xff = forward_headers.get("x-forwarded-for")
+                if existing_xff:
+                    if existing_xff.split(",")[-1].strip() != peer_ip:
+                        forward_headers["X-Forwarded-For"] = f"{existing_xff}, {peer_ip}"
+                else:
+                    forward_headers["X-Forwarded-For"] = peer_ip
+            else:
+                forward_headers["X-Forwarded-For"] = client_ip
+                if "x-real-ip" in forward_headers:
+                    del forward_headers["x-real-ip"]
+
+            upstream_resp: httpx.Response | None = None
+            hand_off_stream = False
+            resp_bytes: bytes | None = None
+            resp_status = 502
+            resp_headers_dict: dict[str, str] = {}
+            resp_header_items: list[tuple[str, str]] = []
+            try:
+                body_arg = (
+                    raw_body
+                    if (raw_body or request.method.upper() not in {"GET", "HEAD"})
+                    else None
+                )
+                upstream_req = active_client.build_request(
+                    method=request.method,
+                    url=upstream_target,
+                    headers=forward_headers,
+                    content=body_arg,
+                )
+                upstream_resp = await active_client.send(upstream_req, stream=True)
+                resp_status = upstream_resp.status_code
+                resp_headers_dict = dict(upstream_resp.headers)
+                resp_header_items = list(upstream_resp.headers.multi_items())
+
+                if not _is_text_like_response(resp_headers_dict):
+                    resp_ctx = ResponseContext(
+                        request_id=ctx.request_id,
+                        status_code=resp_status,
+                        headers=resp_headers_dict,
+                        body_text="",
+                    )
+                    t_resp = time.perf_counter()
+                    resp_decision, resp_trace = active_pipeline.evaluate_response(resp_ctx)
+                    resp_elapsed_s = time.perf_counter() - t_resp
+                    combined_trace = [*req_trace, *resp_trace]
+                    final_decision = (
+                        resp_decision
+                        if (not resp_decision.allowed or req_decision.action == "allow")
+                        else req_decision
+                    )
+                    active_metrics.record(
+                        ctx.method,
+                        final_decision,
+                        trace=combined_trace,
+                        total_latency_s=req_elapsed_s + resp_elapsed_s,
+                    )
+                    if not resp_decision.allowed:
+                        return _build_block_response(request, config, ctx, resp_decision, active_audit)
+
+                    active_upstream = upstream_resp
+
+                    async def _stream_binary():
+                        try:
+                            async for chunk in active_upstream.aiter_bytes():
+                                yield chunk
+                        finally:
+                            await active_upstream.aclose()
+
+                    stream_resp = StreamingResponse(_stream_binary(), status_code=resp_status)
+                    _apply_proxy_response_headers(
+                        stream_resp, resp_header_items, ctx.request_id, final_decision, combined_trace
+                    )
+                    hand_off_stream = True
+                    return stream_resp
+
+                resp_bytes = await _read_bounded_response(upstream_resp, config.max_response_bytes)
+            except httpx.HTTPError as exc:
+                logger.warning("Upstream request failed for %s: %s", upstream_target, exc, exc_info=True)
+                active_metrics.record(
+                    ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
+                )
+                return JSONResponse(
+                    status_code=502,
+                    content={"detail": "Bad Gateway", "request_id": ctx.request_id},
+                    headers={"X-Request-ID": ctx.request_id},
+                )
+            finally:
+                if upstream_resp is not None and not hand_off_stream:
+                    await upstream_resp.aclose()
+
+            if resp_bytes is None:
+                logger.warning(
+                    "Upstream response exceeded max_response_bytes=%d for %s",
+                    config.max_response_bytes,
+                    upstream_target,
                 )
                 active_metrics.record(
-                    ctx.method,
-                    final_decision,
-                    trace=combined_trace,
-                    total_latency_s=req_elapsed_s + resp_elapsed_s,
+                    ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
                 )
-                if not resp_decision.allowed:
-                    return _build_block_response(request, config, ctx, resp_decision, active_audit)
-
-                active_upstream = upstream_resp
-
-                async def _stream_binary():
-                    try:
-                        async for chunk in active_upstream.aiter_bytes():
-                            yield chunk
-                    finally:
-                        await active_upstream.aclose()
-
-                stream_resp = StreamingResponse(_stream_binary(), status_code=resp_status)
-                _apply_proxy_response_headers(
-                    stream_resp, resp_header_items, ctx.request_id, final_decision, combined_trace
+                return JSONResponse(
+                    status_code=502,
+                    content={"detail": "Upstream response too large", "request_id": ctx.request_id},
+                    headers={"X-Request-ID": ctx.request_id},
                 )
-                hand_off_stream = True
-                return stream_resp
 
-            resp_bytes = await _read_bounded_response(upstream_resp, config.max_response_bytes)
-        except httpx.HTTPError as exc:
-            logger.warning("Upstream request failed for %s: %s", upstream_target, exc)
-            active_metrics.record(
-                ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
-            )
-            return JSONResponse(
-                status_code=502,
-                content={"detail": "Bad Gateway", "request_id": ctx.request_id},
-                headers={"X-Request-ID": ctx.request_id},
-            )
-        finally:
-            if upstream_resp is not None and not hand_off_stream:
-                await upstream_resp.aclose()
-
-        if resp_bytes is None:
-            logger.warning(
-                "Upstream response exceeded max_response_bytes=%d for %s",
-                config.max_response_bytes,
-                upstream_target,
-            )
-            active_metrics.record(
-                ctx.method, req_decision, trace=req_trace, total_latency_s=req_elapsed_s
-            )
-            return JSONResponse(
-                status_code=502,
-                content={"detail": "Upstream response too large", "request_id": ctx.request_id},
-                headers={"X-Request-ID": ctx.request_id},
-            )
-
-        body_text = resp_bytes.decode("utf-8", errors="replace") if resp_bytes else ""
-        resp_ctx = ResponseContext(
-            request_id=ctx.request_id,
-            status_code=resp_status,
-            headers=resp_headers_dict,
-            body_text=body_text,
-        )
-        t_resp = time.perf_counter()
-        resp_decision, resp_trace = active_pipeline.evaluate_response(resp_ctx)
-        resp_elapsed_s = time.perf_counter() - t_resp
-
-        if resp_decision.action != "allow":
-            active_audit.log_decision(
-                ctx,
-                resp_decision,
-                trace=resp_trace,
+            body_text = resp_bytes.decode("utf-8", errors="replace") if resp_bytes else ""
+            resp_ctx = ResponseContext(
+                request_id=ctx.request_id,
                 status_code=resp_status,
-                target="response",
+                headers=resp_headers_dict,
+                body_text=body_text,
+            )
+            t_resp = time.perf_counter()
+            resp_decision, resp_trace = active_pipeline.evaluate_response(resp_ctx)
+            resp_elapsed_s = time.perf_counter() - t_resp
+
+            if resp_decision.action != "allow":
+                active_audit.log_decision(
+                    ctx,
+                    resp_decision,
+                    trace=resp_trace,
+                    status_code=resp_status,
+                    target="response",
+                )
+
+            combined_trace = [*req_trace, *resp_trace]
+            final_decision = (
+                resp_decision
+                if (not resp_decision.allowed or req_decision.action == "allow")
+                else req_decision
+            )
+            active_metrics.record(
+                ctx.method,
+                final_decision,
+                trace=combined_trace,
+                total_latency_s=req_elapsed_s + resp_elapsed_s,
             )
 
-        combined_trace = [*req_trace, *resp_trace]
-        final_decision = (
-            resp_decision
-            if (not resp_decision.allowed or req_decision.action == "allow")
-            else req_decision
-        )
-        active_metrics.record(
-            ctx.method,
-            final_decision,
-            trace=combined_trace,
-            total_latency_s=req_elapsed_s + resp_elapsed_s,
-        )
+            if not resp_decision.allowed:
+                return _build_block_response(request, config, ctx, resp_decision, active_audit)
 
-        if not resp_decision.allowed:
-            return _build_block_response(request, config, ctx, resp_decision, active_audit)
+            response = Response(content=resp_bytes, status_code=resp_status)
+            _apply_proxy_response_headers(
+                response, resp_header_items, ctx.request_id, final_decision, combined_trace
+            )
+            return response
 
-        response = Response(
-            content=resp_bytes,
-            status_code=resp_status,
-        )
-        _apply_proxy_response_headers(
-            response, resp_header_items, ctx.request_id, final_decision, combined_trace
-        )
-
-        return response
+        finally:
+            reset_request_id(token)
 
     app.add_api_route("/{full_path:path}", reverse_proxy, methods=_PROXY_METHODS)
     return app
