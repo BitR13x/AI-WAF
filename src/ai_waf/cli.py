@@ -38,8 +38,13 @@ def serve(
     ),
     tls_certfile: Path | None = typer.Option(None, "--tls-certfile", help="TLS certificate path."),
     tls_keyfile: Path | None = typer.Option(None, "--tls-keyfile", help="TLS private key path."),
+    log_level: str | None = typer.Option(None, "--log-level", help="Log level: DEBUG, INFO, WARNING, ERROR."),
+    log_format: str | None = typer.Option(None, "--log-format", help="Log format: text or json."),
+    log_file: Path | None = typer.Option(None, "--log-file", help="Optional rotating log file path."),
 ) -> None:
     """Start the FastAPI/Uvicorn AI-WAF reverse proxy and ForwardAuth service."""
+    from ai_waf.runtime.logging_config import configure_logging, log_startup_banner
+
     cfg = load_config(config)
     if host is not None:
         cfg.listen_host = host
@@ -59,9 +64,24 @@ def serve(
         cfg.tls_certfile = tls_certfile
     if tls_keyfile is not None:
         cfg.tls_keyfile = tls_keyfile
+    if log_level is not None:
+        cfg.log_level = log_level
+    if log_format is not None:
+        cfg.log_format = log_format
+    if log_file is not None:
+        cfg.log_file = log_file
 
     if (cfg.tls_certfile is None) != (cfg.tls_keyfile is None):
         raise typer.BadParameter("Both --tls-certfile and --tls-keyfile must be provided together.")
+
+    configure_logging(
+        level=cfg.log_level,
+        fmt=cfg.log_format,
+        log_file=cfg.log_file,
+        max_bytes=cfg.log_max_bytes,
+        backup_count=cfg.log_backup_count,
+    )
+    log_startup_banner(cfg)
 
     asgi_app = create_app(cfg)
     uvicorn_kwargs: dict[str, object] = {
