@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-waf"
+version = "0.1.0"
+description = "Modular hybrid signature and AI Web Application Firewall"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi",
+    "httpx",
+    "uvicorn",
+    "pydantic",
+    "PyYAML",
+    "typer",
+    "cachetools",
+    "numpy",
+]
+
+[project.optional-dependencies]
+onnx = [
+    "onnxruntime",
+    "tokenizers",
+]
+train = [
+    "torch",
+    "transformers",
+    "datasets",
+    "scikit-learn",
+    "matplotlib>=3.8",
+    "soup-cli[train]",
+]
+dev = [
+    "pytest",
+    "ruff",
+    "matplotlib>=3.8",
+    "nbformat",
+]
+
+[project.scripts]
+ai-waf = "ai_waf.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
