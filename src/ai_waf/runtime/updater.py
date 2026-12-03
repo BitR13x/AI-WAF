@@ -58,7 +58,7 @@ def atomic_download_rule(
             raise
         return True
     except httpx.HTTPError as exc:
-        logger.warning("HTTP error downloading %s: %s", url, exc)
+        logger.warning("HTTP error downloading %s: %s", url, exc, exc_info=True)
         return False
     finally:
         if owns_client:
