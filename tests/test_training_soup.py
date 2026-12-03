@@ -50,12 +50,12 @@ def test_soup_yaml_schema_and_alpaca_export_and_dataset_fetcher(tmp_path: Path):
     def mock_dl(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="/index.html\n/login?user=admin\n")
 
-    dl_client = httpx.Client(transport=httpx.MockTransport(mock_dl))
-    fetched = fetch_missing_datasets(
-        tmp_path / "data",
-        ssrf_seed_path=REPO_ROOT / "rules" / "request" / "url" / "ssrf.data",
-        client=dl_client,
-    )
+    with httpx.Client(transport=httpx.MockTransport(mock_dl)) as dl_client:
+        fetched = fetch_missing_datasets(
+            tmp_path / "data",
+            ssrf_seed_path=REPO_ROOT / "rules" / "request" / "url" / "ssrf.data",
+            client=dl_client,
+        )
     for key in PUBLIC_DATASET_URLS:
         assert key in fetched and fetched[key].is_file()
     assert "ssrf" in fetched and fetched["ssrf"].is_file()
@@ -374,14 +374,15 @@ def test_enriched_corpus_builder_decollision_envelopes_and_zero_leakage(tmp_path
 
     assert len(ENRICHED_PUBLIC_URLS) >= 15
     mock_client = httpx.Client(transport=httpx.MockTransport(mock_enriched_dl))
-    paths = build_enriched_waf_corpus(
-        data_dir=tmp_path / "data",
-        train_per_attack_class=20,
-        train_benign_count=30,
-        test_per_class=5,
-        seed=42,
-        client=mock_client,
-    )
+    with mock_client:
+        paths = build_enriched_waf_corpus(
+            data_dir=tmp_path / "data",
+            train_per_attack_class=20,
+            train_benign_count=30,
+            test_per_class=5,
+            seed=42,
+            client=mock_client,
+        )
     train_loaded = load_jsonl_samples(paths["curated_train"])
     test_loaded = load_jsonl_samples(paths["eval_test"])
     soup_loaded = load_jsonl_samples(paths["soup_train"])

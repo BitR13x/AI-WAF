@@ -372,6 +372,7 @@ def test_cli_check_payload_serve_sync_and_legacy_shims(tmp_path: Path, monkeypat
             "--no-block",
             "--rules-dir",
             str(REPO_ROOT / "rules"),
+            "--disable-ai",
         ],
     )
     assert serve_res.exit_code == 0
