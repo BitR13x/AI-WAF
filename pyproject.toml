@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Modular hybrid signature and AI Web Application Firewall"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.100.0,<0.150.0",
+    "fastapi>=0.100.0,<0.142.0",
     "httpx",
     "uvicorn",
     "pydantic",
