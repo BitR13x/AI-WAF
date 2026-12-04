@@ -17,16 +17,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Install uv and Python ${{ matrix.python-version }}
+        uses: astral-sh/setup-uv@v5
         with:
+          enable-cache: true
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install --upgrade -e ".[dev,onnx]"
-          python -c "import fastapi; v=fastapi.__version__; assert tuple(int(x) for x in v.split('.')[:2]) < (0,150), f'fastapi {v} >= 0.150.0 pulls in opentelemetry; check pyproject.toml pin'"
+        run: uv sync --extra dev --extra onnx --frozen
 
       - name: Validate shell scripts
         run: |
@@ -34,4 +32,4 @@ jobs:
           bash -n start.sh
 
       - name: Run pytest suite
-        run: pytest -v -W error
+        run: uv run pytest -v -W error
