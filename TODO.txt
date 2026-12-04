@@ -1,4 +1,0 @@
-1) [done] Structured JSON audit logging with sensitive header redaction (`src/ai_waf/runtime/telemetry.py`)
-2) [done] Modular pipeline optimization, Prometheus metrics, Grafana Internet Flow dashboard (`deploy/grafana/dashboards/waf_internet_flow.json`), and training evaluation graphs
-3) [done] Comprehensive unit, integration, and deployment artifact tests (`tests/`)
-4) [done] End-to-end documentation (`README.md`), CI workflow (`.github/workflows/ci.yml`), Docker stack (`deploy/`), and host `nftables` sync (`deploy/sync_nftables.sh`)
